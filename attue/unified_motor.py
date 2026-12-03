@@ -567,7 +567,6 @@ class UnifiedExecutor(Executor):
             hazard = ("requested" if self.stop.is_set() else hazard) or force_hold_reason
         else:
             hazard = force_hold_reason or ("requested" if self.stop.is_set() else hazard)
-        route = self.state.routes.latest()
         feedback = self.history[-1] if self.history else None
         measured = feedback[1:3] if feedback and feedback[3] and 0. <= now-feedback[0] <= .15 else None
         if hazard:
@@ -583,6 +582,9 @@ class UnifiedExecutor(Executor):
             self._wheel_gap = gap = None
         restored = (not hazard and gap is not None and pose is not None and measured is not None
                     and self.last_pair == (0, 0) and feedback[0] > gap[1])
+        # A successor or a restriction may arrive during pose lookup. Use the
+        # latest publication with this pose before deciding what to send.
+        route = self.state.routes.latest()
         if restored:
             self.follower.wheel_feedback_restored()
         if (self.follower.feedback_path is not None and not hazard and pose is not None

@@ -50,6 +50,30 @@ def route_sweeps(rest, brakes):
     return sweeps
 
 
+def raw_supports_rolling_sweeps(frame, sweeps, clearance):
+    """Check the unfused full raster for a rolling edge already supported by history.
+
+    The raster extent must contain the route and both wheel stopping envelopes.
+    Unknown cells add no obstacle evidence. A missing depth source cannot renew
+    the edge, even if a producer supplied synthetic free cells.
+    """
+    if frame is None or not sweeps or not frame.has_depth_returns:
+        return False
+    inverse = inverse_planar(frame.pose)
+    occupied = _occupied(frame)
+
+    def patch(r0, r1, c0, c1):
+        return occupied[r0:r1, c0:c1]
+
+    for start, leg in sweeps:
+        local = compose_planar(inverse, (start.x, start.y, start.yaw))
+        hit = first_contact(patch, occupied.shape, frame.origin, frame.resolution,
+                            local, leg.distance, leg.angle, 1., clearance=clearance)
+        if hit is not None:
+            return False
+    return True
+
+
 def sweep_world_bounds(sweeps, clearance):
     """World AABB enclosing the continuous chassis and wheel-stop sweeps."""
     if not sweeps:

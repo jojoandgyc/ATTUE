@@ -11,9 +11,43 @@ from attue.planner import Pose, Segment
 from attue.unified_execution import GlobalRoute
 from attue.unified_motor import UnifiedExecutor
 from attue.unified_routes import UnifiedRoutePlanner
+from test_feedback_path_resume import ResumeBench
 from test_unified_execution import Axle
 from test_unified_pipeline import Intent
 from test_unified_routes import SCOPE, frame, goal, wait_for
+
+
+@pytest.mark.parametrize("boundary", ["expired", "endpoint", "obstacle"])
+def test_route_published_during_pose_lookup_controls_this_wheel_write(boundary):
+    bench = ResumeBench()
+    if boundary == "expired":
+        with bench.planner._cv:
+            bench.planner._publish(bench.planner._input, bench.route.segments, bench.route.start,
+                                   "follow_station", 10.45, 0)
+        bench.tick(10.10, bench.executor.last_pair)
+        at = 10.46
+    else:
+        bench.pose = (.8, 0., 0.)  # End of the acknowledged route.
+        at = 10.10
+
+    def lookup(at):
+        bench.world.pose_at = lambda _: bench.pose
+        if boundary == "obstacle":
+            bench.publish(legs=(), restrict=True)
+        else:
+            bench.publish(start=Pose(*bench.pose), legs=(Segment(.3, 0.),))
+        return bench.pose
+
+    bench.world.pose_at = lookup
+    sent = len(bench.requests)
+    bench.tick(at, bench.executor.last_pair)
+    new_requests = bench.requests[sent:]
+    assert len(new_requests) == 1
+    if boundary == "obstacle":
+        assert new_requests[0].stop and new_requests[0].reason == "measured_route_limit"
+    else:
+        assert min(new_requests[0].left_rpm, new_requests[0].right_rpm) > 0
+        assert bench.executor._acknowledged_route is bench.planner.latest()
 
 
 def test_equal_wheel_pair_keeps_the_acknowledged_route_until_replacement_reaches_wire():
