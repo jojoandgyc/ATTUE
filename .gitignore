@@ -1,0 +1,12 @@
+# Field recordings, reconstructed scenes and experiment outputs on the board
+/runs/
+/archives/
+/data/
+results/
+
+# Local link to the board's camera and motor runtime
+/.legacy-runtime
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.venv/

@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1560" height="1360" viewBox="0 0 1560 1360">
+<defs>
+<marker id="direct" viewBox="0 0 10 10" refX="8.3" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 L2.8,5 Z" fill="#187c77"/></marker>
+<marker id="echo" viewBox="0 0 10 10" refX="8.3" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 L2.8,5 Z" fill="#447692"/></marker>
+<marker id="muted" viewBox="0 0 10 10" refX="8.3" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 L2.8,5 Z" fill="#71818b"/></marker>
+</defs>
+<rect x="0" y="0" width="1560" height="1360" rx="0" fill="#f5f8f7" stroke="none" stroke-width="1.5"/>
+<rect x="0" y="0" width="1560" height="119" rx="0" fill="#132f39" stroke="none" stroke-width="1.5"/>
+<text x="53" y="62" font-family="Noto Sans CJK SC,sans-serif" font-weight="730" font-size="43" fill="#ffffff" text-anchor="start">ATTUE  未知环境主动目标追踪</text>
+<text x="55" y="97" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="22" fill="#a6ced0" text-anchor="start">当前板端架构   /   run-attue --drive   /   默认 unified 模式</text>
+<text x="1507" y="64" font-family="Noto Sans CJK SC,sans-serif" font-weight="550" font-size="25" fill="#d5e7e5" text-anchor="end">2026.12.01</text>
+<text x="1507" y="96" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="18" fill="#a6ced0" text-anchor="end">按正式启动入口核对</text>
+<text x="57" y="163" font-family="Noto Sans CJK SC,sans-serif" font-weight="740" font-size="32" fill="#274450" text-anchor="start">输入观测</text>
+<rect x="64" y="184" width="418" height="113" rx="12" fill="#fff" stroke="#c3d3d9" stroke-width="1.5"/>
+<text x="84" y="223" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">目标会话</text>
+<text x="84" y="255" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">YOLO 人体框、身份归属和配准深度</text>
+<text x="84" y="285" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">产出目标方位及有效测距</text>
+<rect x="541" y="184" width="418" height="113" rx="12" fill="#fff" stroke="#c3d3d9" stroke-width="1.5"/>
+<text x="561" y="223" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">车体运动观测</text>
+<text x="561" y="255" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">轮速反馈、陀螺仪</text>
+<text x="561" y="285" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">RGB-D 视觉里程计提供漂移校正</text>
+<rect x="1018" y="184" width="418" height="113" rx="12" fill="#fff" stroke="#c3d3d9" stroke-width="1.5"/>
+<text x="1038" y="223" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">环境深度</text>
+<text x="1038" y="255" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">Gemini 335 深度图、相机安装参数</text>
+<text x="1038" y="285" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">按高度过滤地面，分出人体与静态占据</text>
+<rect x="40" y="333" width="1422" height="268" rx="18" fill="#e8f3ef" stroke="#aacac0" stroke-width="1.5"/>
+<text x="64" y="383" font-family="Noto Sans CJK SC,sans-serif" font-weight="740" font-size="32" fill="#155f55" text-anchor="start">统一地图模型</text>
+<text x="1431" y="380" font-family="Noto Sans CJK SC,sans-serif" font-weight="470" font-size="22" fill="#3b675e" text-anchor="end">目标、车姿与环境按采集时间对齐</text>
+<path d="M273,298 V329" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<path d="M750,298 V329" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<path d="M1227,298 V329" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<rect x="64" y="409" width="418" height="115" rx="12" fill="#fff" stroke="#abcbbf" stroke-width="1.5"/>
+<text x="84" y="448" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">目标点与跟随站位</text>
+<text x="84" y="480" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">把实测人像位置投到地图上</text>
+<text x="84" y="510" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">失见时保留搜索方向</text>
+<rect x="541" y="409" width="418" height="115" rx="12" fill="#fff" stroke="#abcbbf" stroke-width="1.5"/>
+<text x="561" y="448" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">车姿与航向时间序列</text>
+<text x="561" y="480" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">以轮速积分推进车轴位姿</text>
+<text x="561" y="510" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">有效陀螺仪补转角，视觉校正漂移</text>
+<rect x="1018" y="409" width="418" height="115" rx="12" fill="#fff" stroke="#abcbbf" stroke-width="1.5"/>
+<text x="1038" y="448" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">当前占据与滚动历史栅格</text>
+<text x="1038" y="480" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">近场深度先交付，历史图独立融合</text>
+<text x="1038" y="510" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">人体短时保留，实测墙体单独保留</text>
+<path d="M539,466 H485" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<path d="M961,466 H1014" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<text x="66" y="570" font-family="Noto Sans CJK SC,sans-serif" font-weight="670" font-size="21" fill="#316d60" text-anchor="start">对规划提供</text>
+<text x="207" y="570" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="23" fill="#164e43" text-anchor="start">车轴位姿与航向　·　跟随站位、回中或搜索方位　·　近场占据与历史障碍</text>
+<path d="M750,603 V630" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<rect x="40" y="637" width="1422" height="318" rx="18" fill="#eaf1f6" stroke="#b3c9d8" stroke-width="1.5"/>
+<text x="64" y="684" font-family="Noto Sans CJK SC,sans-serif" font-weight="740" font-size="32" fill="#204b63" text-anchor="start">全局规划与路线发布</text>
+<text x="1430" y="682" font-family="Noto Sans CJK SC,sans-serif" font-weight="470" font-size="22" fill="#3f687d" text-anchor="end">三项后台工作可并行</text>
+<rect x="64" y="707" width="418" height="108" rx="12" fill="#fff" stroke="#b5c9d4" stroke-width="1.5"/>
+<text x="84" y="746" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">近场首段候选</text>
+<text x="84" y="778" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">验证眼前直线或圆弧</text>
+<text x="84" y="808" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">同时检查车身和制动空间</text>
+<rect x="541" y="707" width="418" height="108" rx="12" fill="#fff" stroke="#b5c9d4" stroke-width="1.5"/>
+<text x="561" y="746" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">全局路线求解</text>
+<text x="561" y="778" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">先试直达与备选站位</text>
+<text x="561" y="808" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">遇到阻挡再求绕行路线</text>
+<rect x="1018" y="707" width="418" height="108" rx="12" fill="#fff" stroke="#b5c9d4" stroke-width="1.5"/>
+<text x="1038" y="746" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">旧路线余段复核</text>
+<text x="1038" y="778" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">车已停稳时在后台重查旧余段</text>
+<text x="1038" y="808" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">将复核结果交回发布线程</text>
+<path d="M484,760 H537" fill="none" stroke="#71818b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#muted)" stroke-dasharray="8 7"/>
+<path d="M273,817 V843 H512 V858" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<path d="M750,817 V858" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<path d="M1227,817 V843 H988 V858" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<rect x="258" y="864" width="984" height="74" rx="12" fill="#134f52" stroke="none" stroke-width="1.5"/>
+<text x="750" y="898" font-family="Noto Sans CJK SC,sans-serif" font-weight="720" font-size="30" fill="#ffffff" text-anchor="middle">全局路线发布器   ·   唯一路线出口</text>
+<text x="750" y="924" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="20" fill="#d3efea" text-anchor="middle">复核首段或整条路线，按版本发布，发现阻挡可截短或撤销</text>
+<path d="M750,940 V976 H394 V1036" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<text x="56" y="1013" font-family="Noto Sans CJK SC,sans-serif" font-weight="740" font-size="32" fill="#274450" text-anchor="start">运控与实车反馈</text>
+<text x="1433" y="1013" font-family="Noto Sans CJK SC,sans-serif" font-weight="470" font-size="22" fill="#3c6477" text-anchor="end">控制目标周期 50 毫秒（20 Hz）</text>
+<rect x="64" y="1040" width="418" height="125" rx="12" fill="#fff" stroke="#c3d3d9" stroke-width="1.5"/>
+<text x="84" y="1079" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">路线跟踪</text>
+<text x="84" y="1111" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">按实测车姿与轮速沿有效余段行驶</text>
+<text x="84" y="1141" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">新路线从可接位置切入，计算左右轮速</text>
+<rect x="541" y="1040" width="418" height="125" rx="12" fill="#fff" stroke="#c3d3d9" stroke-width="1.5"/>
+<text x="561" y="1079" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">串口执行</text>
+<text x="561" y="1111" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">协调反馈读取和成对写入的时间</text>
+<text x="561" y="1141" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">暂停、已启用的红外和驱动故障可中止</text>
+<rect x="1018" y="1040" width="418" height="125" rx="12" fill="#fff" stroke="#c3d3d9" stroke-width="1.5"/>
+<text x="1038" y="1079" font-family="Noto Sans CJK SC,sans-serif" font-weight="690" font-size="28" fill="#142f3b" text-anchor="start">驱动器与车轮</text>
+<text x="1038" y="1111" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">驱动回执确认指令收到</text>
+<text x="1038" y="1141" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="21" fill="#405764" text-anchor="start">编码器给出左右轮实际转速</text>
+<path d="M484,1100 H537" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<path d="M961,1100 H1014" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<path d="M1438,1102 H1497 V167 H750 V181" fill="none" stroke="#447692" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#echo)" stroke-dasharray="8 7"/>
+<path d="M800,1038 V977 H1263 V903 H1244" fill="none" stroke="#447692" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#echo)" stroke-dasharray="8 7"/>
+<text x="1030" y="970" font-family="Noto Sans CJK SC,sans-serif" font-weight="550" font-size="17" fill="#447692" text-anchor="middle">回执、实测进度与制动余量</text>
+<rect x="40" y="1203" width="1422" height="104" rx="13" fill="#fff" stroke="#cbd7d9" stroke-width="1.5"/>
+<rect x="40" y="1203" width="6" height="104" rx="3" fill="#187c77" stroke="none" stroke-width="1.5"/>
+<text x="66" y="1241" font-family="Noto Sans CJK SC,sans-serif" font-weight="700" font-size="24" fill="#155e53" text-anchor="start">何时继续走</text>
+<text x="238" y="1241" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="22" fill="#25414d" text-anchor="start">后台重算期间，现有路线仍可接入、有效且有足够制动余量时，执行器继续跟踪。</text>
+<text x="66" y="1283" font-family="Noto Sans CJK SC,sans-serif" font-weight="700" font-size="24" fill="#82531f" text-anchor="start">何时会停</text>
+<text x="238" y="1283" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="22" fill="#25414d" text-anchor="start">路线到期或走尽、障碍截断余程、车姿或轮速证据缺失，以及暂停或联锁生效。</text>
+<path d="M58,1337 H109" fill="none" stroke="#187c77" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#direct)"/>
+<text x="122" y="1343" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="17" fill="#385460" text-anchor="start">数据或指令</text>
+<path d="M281,1337 H332" fill="none" stroke="#447692" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#echo)" stroke-dasharray="8 7"/>
+<text x="346" y="1343" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="17" fill="#385460" text-anchor="start">实车反馈</text>
+<path d="M498,1337 H549" fill="none" stroke="#71818b" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#muted)" stroke-dasharray="8 7"/>
+<text x="562" y="1343" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="17" fill="#385460" text-anchor="start">可选求解提示</text>
+<text x="1460" y="1343" font-family="Noto Sans CJK SC,sans-serif" font-weight="400" font-size="18" fill="#47616a" text-anchor="end">点云归档与事件日志用于回放诊断</text>
+</svg>

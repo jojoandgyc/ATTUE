@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+project=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$project"
+python=/usr/bin/python3
+user_site=$("$python" -c 'import sys;print("/home/topeet/.local/lib/python%d.%d/site-packages" % sys.version_info[:2])')
+export PYTHONPATH="$project:$user_site${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+exec "$python" -B -m attue.live_board "$@"

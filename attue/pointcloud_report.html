@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ATTUE · 整轮点云与小车</title>
+<style>
+:root{font-family:system-ui,"Microsoft YaHei","Noto Sans CJK SC",sans-serif;color:#193541;background:#f2f6f6;font-size:14px}
+*{box-sizing:border-box}body{margin:0}main{max-width:1480px;margin:0 auto;padding:18px clamp(12px,3vw,42px)}
+header,.toolbar,.playback,.layers{display:flex;align-items:center;flex-wrap:wrap;gap:7px 12px}
+header,.toolbar{justify-content:space-between}h1{margin:0;font-size:clamp(20px,3vw,30px);letter-spacing:-.04em}
+p{margin:4px 0;line-height:1.5}header p,.subtle,footer{color:#4e6570;font-size:12px}.toolbar{margin:15px 0 8px}
+button,select,.download{border:1px solid #9eafb5;border-radius:5px;background:#fbfdfd;color:#173740;min-height:33px;padding:5px 10px;font:inherit}
+button,select,.download,label{cursor:pointer}button[aria-pressed=true]{background:#225c62;color:#fff;border-color:#225c62}
+button:disabled{opacity:.45;cursor:default}button:hover,.download:hover{border-color:#276770}.download{text-decoration:none;display:inline-flex;align-items:center}button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible,canvas:focus-visible{outline:3px solid #e5a23b}
+.canvasBox{position:relative;width:100%;height:clamp(330px,63vh,780px);overflow:hidden;border:1px solid #b7c6ca;border-radius:7px;background:#eaf0f2}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+.area-label{position:absolute;pointer-events:none;background:rgba(250,253,253,.92);border:1px solid #acbfc2;border-radius:4px;padding:2px 4px;font-size:10px;color:#36525c;white-space:nowrap;transform:translate(-50%,0)}.key,.scale{position:absolute;bottom:10px;background:rgba(249,252,252,.93);padding:5px 8px;border:1px solid #c3cfd2;border-radius:4px;font-size:11px;pointer-events:none}.key{right:10px}.scale{left:10px;text-align:center}
+.gradient{height:4px;margin:3px 0;background:linear-gradient(90deg,#3774a8,#3eaaa2,#dcc25c,#cb7458)}
+.targetDot{display:inline-block;width:9px;height:9px;margin:0 3px;border-radius:50%;background:#ff1493}
+.ruler{display:block;border:solid #345058;border-width:0 1px 1px;height:4px}.playback,.layers{margin:9px 0}
+.playback input{width:min(410px,40vw)}input{accent-color:#24666a}.warning{color:#8a513a}.frame{font-variant-numeric:tabular-nums}
+footer{border-top:1px solid #c7d3d6;margin-top:10px;padding-top:6px}.empty{padding:30px 0;color:#546971}[hidden]{display:none!important}
+@media(max-width:670px){main{padding:12px 9px}.canvasBox{height:55vh;min-height:290px}.toolbar{gap:8px}button,select,.download{min-height:31px;font-size:12px}.playback input{width:42vw}.area-label{position:absolute;pointer-events:none;background:rgba(250,253,253,.92);border:1px solid #acbfc2;border-radius:4px;padding:2px 4px;font-size:10px;color:#36525c;white-space:nowrap;transform:translate(-50%,0)}.key,.scale{bottom:5px}}
+</style>
+</head>
+<body><main>
+<header><div><h1>整轮点云与小车</h1><p id="run"></p></div><div class="group"><a class="download" id="download" hidden download>下载本段 PLY</a> <a class="download" id="wholeDownload" hidden download>下载整轮 PLY</a></div></header>
+<p class="empty" id="empty" hidden>本轮没有保存可显示的深度点。</p>
+<section id="viewer" hidden>
+<div class="toolbar">
+  <label>地图片段 <select id="segments" aria-label="切换地图片段"></select></label>
+  <label>环境显示 <select id="environment"><option value="cloud">整段空间点云</option><option value="cells">此帧实测栅格</option></select></label>
+  <div role="group" aria-label="视角">
+    <button type="button" data-view="oblique" aria-pressed="true">斜视</button>
+    <button type="button" data-view="top" aria-pressed="false">俯视</button>
+    <button type="button" data-view="side" aria-pressed="false">侧视</button>
+    <button type="button" id="focus" aria-pressed="false">看小车</button>
+    <button type="button" id="reset">复位</button>
+  </div>
+</div>
+<div class="canvasBox">
+  <canvas id="world" tabindex="0" aria-label="三维点云、小车及分段轨迹"></canvas>
+  <div id="areaLabels" aria-hidden="true"></div>
+  <div class="scale"><span id="scaleLabel"></span><span class="ruler" id="ruler"></span></div>
+  <div class="key" id="heightKey">相对高度 Z（米）<div class="gradient"></div><span id="heightRange"></span></div>
+  <div class="key" id="cellsKey" hidden><span style="color:#a82e12">■ 占据</span>　<span style="color:#08796b">■ 通行</span>　空白处无本帧判定</div>
+</div>
+<div class="playback" id="playback"><label for="time">小车位姿</label><button type="button" id="first">起点</button><input type="range" id="time" min="0" step="1" value="0"><button type="button" id="last">终点</button><button type="button" id="nextTarget" hidden>下一帧人物点云</button><span class="frame" id="frame"></span></div>
+<div class="layers">
+  <label><input type="checkbox" id="vehicle" checked> 小车模型</label>
+  <label><input type="checkbox" id="footprint" checked> 车身轮廓与朝向</label>
+  <label><input type="checkbox" id="trace" checked> 后轴轨迹</label>
+  <label><input type="checkbox" id="target" checked> <span class="targetDot" aria-hidden="true"></span>跟随人物点云</label>
+  <span class="subtle" id="summary"></span>
+</div>
+<p class="subtle" id="targetState"></p>
+<p id="modelNote" class="subtle"></p><p id="error" class="warning" role="alert" hidden></p>
+<footer>拖动旋转 · 滚轮或双指缩放 · Shift＋拖动或双指平移 · 箭头键旋转 · Home 复位</footer>
+</section>
+<p id="note" class="subtle"></p>
+<noscript>请启用 JavaScript 查看交互点云。</noscript>
+</main><script>
+'use strict';
+const report = __REPORT_JSON__;
+const byId = id => document.getElementById(id);
+const canvas = byId('world');
+const number = new Intl.NumberFormat('zh-CN');
+const colors = [[.216,.455,.659],[.243,.667,.635],[.863,.761,.361],[.796,.455,.345]];
+const purple = [.43,.27,.65], orange = [.92,.43,.07];
+const pink = [1,20/255,147/255];
+let active, layers, bounds, points, poses, view, renderer, carGeometry;
+let yaw, pitch, zoom, panX, panY, scale, width, height, drawing = false;
+let low, high, focusCar=false, areas=[];
+let targetRanges=new Map(), targetFrames=[], totalTargetFrames=0;
+let gridFrames=new Map(), displayedGrid;
+const body = report.vehicle;
+const flags = {trace:'trace', model:'vehicle', footprint:'footprint',target:'target'};
+function floats(encoded, Type=Float32Array){
+  const raw = atob(encoded);
+  const bytes = Uint8Array.from(raw, ch=>ch.charCodeAt(0));
+  return new Type(bytes.buffer);
+}
+function group(vertices, mode, dynamic=false){return {vertices:new Float32Array(vertices),mode,dynamic};}
+function vertex(out,p,c){out.push(...p,...c);}
+function line(out,p,q,c){vertex(out,p,c);vertex(out,q,c);}
+function frame(){
+  if(drawing) return;
+  drawing = true;
+  requestAnimationFrame(()=>{drawing=false;paint();});
+}
+function heightColor(z){
+  const val=Math.max(0,Math.min(3,(z-low)*3/(high-low)));
+  const i=Math.min(2,Math.floor(val)), t=val-i;
+  return colors[i].map((v,j)=>v*(1-t)+colors[i+1][j]*t);
+}
+function vehicleGeometry(){
+  const tris=[], lines=[];let meshGeometry;
+  const rear=-body.axle_from_rear, front=rear+body.length, half=body.width/2;
+  const z=.025, corners=[[rear,-half,z],[front,-half,z],[front,half,z],[rear,half,z]];
+  for(let i=0;i<4;i++) line(lines,corners[i],corners[(i+1)%4],orange);
+  const tip=front+Math.min(.22,body.length*.18);
+  line(lines,[front,0,z],[tip,0,z],orange);
+  for(const side of [-1,1]) line(lines,[tip,0,z],[front+.03,side*.10*body.width,z],orange);
+  if(report.vehicleMesh){
+    const mesh=report.vehicleMesh, pts=floats(mesh.xyz_mm,Int16Array), ids=floats(mesh.indices,Uint16Array);
+    meshGeometry={coordinates:Float32Array.from(pts,v=>v/1000),indices:ids};
+    const palette=floats(mesh.palette_rgb,Uint8Array), faceColor=floats(mesh.face_colors,Uint8Array);
+    for(let f=0;f<faceColor.length;f++){
+      const ci=faceColor[f]*3, c=[palette[ci]/255,palette[ci+1]/255,palette[ci+2]/255];
+      for(let k=0;k<3;k++){
+        const j=3*ids[f*3+k];
+        vertex(tris,[pts[j]/1000,pts[j+1]/1000,pts[j+2]/1000],c);
+      }
+    }
+  }else{
+    // Display geometry is kept separate from measured depth and the exported PLY.
+    function face(a,b,c,d,color){for(const p of [a,b,c,a,c,d]) vertex(tris,p,color);}
+    function box(x0,x1,y0,y1,z0,z1,c){
+      const b=[[x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0]],t=b.map(p=>[p[0],p[1],z1]);
+      face(...t,c);face(...b,c);
+      for(let i=0;i<4;i++){const j=(i+1)%4;face(b[i],b[j],t[j],t[i],c.map(v=>v*(i%2?.65:.82)));}
+    }
+    function wheel(x,y,r){
+      const w=body.width*.09, col=[.19,.23,.25], N=12;
+      for(let j=0;j<N;j++){
+        const a=2*Math.PI*j/N,b=2*Math.PI*(j+1)/N;
+        const rim=(t,s)=>[x+r*Math.cos(t),y+s*w/2,r+r*Math.sin(t)];
+        face(rim(a,-1),rim(b,-1),rim(b,1),rim(a,1),col);
+        for(const s of [-1,1]) for(const p of [[x,y+s*w/2,r],rim(a,s),rim(b,s)]) vertex(tris,p,[.29,.34,.36]);
+      }
+    }
+    const radius=Math.min(body.length*.115,body.height*.16),deck=radius*2;
+    box(rear,front,-half*.83,half*.83,.8*radius,deck,[.21,.38,.49]);
+    for(const side of [-1,1]){
+      wheel(0,side*half*.91,radius);wheel(front-radius,side*half*.91,radius*.72);
+      box(front-body.length*.12,front-body.length*.08,side*half*.68-.018,side*half*.68+.018,deck,body.height*.95,[.39,.50,.55]);
+    }
+    box(front-body.length*.18,front,-half*.75,half*.75,.95*body.height,body.height,[.28,.43,.50]);
+    box(body.camera_x-.045,body.camera_x+.045,body.camera_y-.065,body.camera_y+.065,body.camera_z-.026,body.camera_z+.026,[.11,.15,.20]);
+  }
+  return {model:{...group(tris,'triangles',true),...meshGeometry},footprint:group(lines,'lines',true)};
+}
+function loadSegment(index){
+  const overview=index<0, selected=overview?report.segments:[report.segments[index]];
+  const parts=selected.map(seg=>{
+    const xyz=floats(seg.points);
+    if(xyz.length!==seg.count*3 || !seg.count) throw new Error('该片段的点数与记录不一致。');
+    const offset=overview?seg.displayOffsetX:0;
+    if(!Number.isFinite(offset)) throw new Error('分区排列缺少显示偏移。');
+    return {seg,xyz,offset,track:seg.poses||[]};
+  });
+  active=overview?{
+    overview:true,count:selected.reduce((n,s)=>n+s.count,0),
+    voxel:Math.min(...selected.map(s=>s.voxel))
+  }:selected[0];
+  poses=overview?[]:parts[0].track;
+  gridFrames=new Map((active.gridSnapshots||[]).map(g=>[g.poseIndex,g]));
+  displayedGrid=null;
+  byId('environment').disabled=!gridFrames.size;
+  if(!gridFrames.size) byId('environment').value='cloud';
+  const min=[Infinity,Infinity,Infinity], max=[-Infinity,-Infinity,-Infinity];
+  function include(x,y,z){min[0]=Math.min(min[0],x);min[1]=Math.min(min[1],y);min[2]=Math.min(min[2],z);
+                         max[0]=Math.max(max[0],x);max[1]=Math.max(max[1],y);max[2]=Math.max(max[2],z);}
+  const labels=byId('areaLabels');labels.textContent='';areas=[];
+  targetRanges=new Map();targetFrames=[];totalTargetFrames=0;
+  const samples=[];
+  let targetCount=0;
+  for(const [i,{xyz,offset,seg}] of parts.entries()){
+    let partMinX=Infinity, partMaxX=-Infinity, partMinY=Infinity;
+    for(let j=0;j<xyz.length;j+=3){
+      const x=xyz[j]+offset;include(x,xyz[j+1],xyz[j+2]);
+      partMinX=Math.min(partMinX,x);partMaxX=Math.max(partMaxX,x);partMinY=Math.min(partMinY,xyz[j+1]);
+    }
+    if(overview){
+      const element=document.createElement('span');element.className='area-label';element.textContent=(i+1)+' · CAP '+seg.first+'–'+seg.last;
+      labels.append(element);areas.push({element,x:(partMinX+partMaxX)/2,y:partMinY,z:0});
+    }
+    for(const sample of seg.targets||[]){
+      // CAP numbers can repeat after a camera restart. The exporter supplies
+      // the pose index from the same depth exposure, as well as its CAP.
+      if(!Number.isInteger(sample.poseIndex) || seg.poses?.[sample.poseIndex]?.[3]!==sample.cap || !sample.count) continue;
+      const coords=floats(sample.points);
+      if(coords.length!==3*sample.count) throw new Error('人物采样点数与记录不一致。');
+      samples.push({coords,offset});
+      if(!overview) targetRanges.set(sample.poseIndex,{start:targetCount,count:sample.count});
+      targetCount+=sample.count;totalTargetFrames++;
+    }
+  }
+  low=Math.floor(min[2]*10)/10;high=Math.max(low+.1,Math.ceil(max[2]*10)/10);
+  byId('heightRange').textContent=low.toFixed(1)+' → '+high.toFixed(1);
+  const targetPoints=new Float32Array(6*targetCount);
+  let write=0;
+  for(const {coords,offset} of samples){
+    for(let i=0;i<coords.length;i+=3){
+      const x=coords[i]+offset,y=coords[i+1],z=coords[i+2];
+      include(x,y,z);
+      targetPoints[write]=x;targetPoints[write+1]=y;targetPoints[write+2]=z;
+      targetPoints.set(pink,write+3);write+=6;
+    }
+  }
+  targetFrames=Array.from(targetRanges.keys()).sort((a,b)=>a-b);
+  for(const {offset,track} of parts) for(const [x,y] of track){
+    include(offset+x-body.length,y-body.length,0);include(offset+x+body.length,y+body.length,body.height);
+  }
+  bounds={min,max,centre:min.map((v,i)=>(v+max[i])/2),radius:Math.max(1,Math.hypot(...max.map((v,i)=>v-min[i]))/2)};
+  points=new Float32Array(active.count*6);
+  const trace=[], grid=[], vehicles={};let cursor=0;
+  for(const [i,{seg,xyz,offset,track}] of parts.entries()){
+    for(let j=0;j<xyz.length;j+=3){
+      points[cursor]=xyz[j]+offset;points[cursor+1]=xyz[j+1];points[cursor+2]=xyz[j+2];
+      points.set(heightColor(xyz[j+2]),cursor+3);cursor+=6;
+    }
+    const breaks=new Set(seg.breaks||[]);
+    for(let j=1;j<track.length;j++){
+      if(breaks.has(j)) continue;
+      const a=track[j-1],b=track[j];
+      line(trace,[a[0]+offset,a[1],.05],[b[0]+offset,b[1],.05],purple);
+    }
+    if(!overview || !track.length) continue;
+    const end=track[track.length-1], pose=[end[0]+offset,end[1],end[2]];
+    for(const [name,layer] of Object.entries(carGeometry))
+      vehicles[name+i]={...layer,kind:name,fixedPose:pose};
+  }
+  const gridStep=Math.max(.5,Math.pow(2,Math.ceil(Math.log2(bounds.radius/12))));
+  const loX=Math.floor(min[0]/gridStep)*gridStep, hiX=Math.ceil(max[0]/gridStep)*gridStep;
+  const loY=Math.floor(min[1]/gridStep)*gridStep, hiY=Math.ceil(max[1]/gridStep)*gridStep, grey=[.78,.83,.84];
+  for(let x=loX;x<=hiX;x+=gridStep) line(grid,[x,loY,-.015],[x,hiY,-.015],grey);
+  for(let y=loY;y<=hiY;y+=gridStep) line(grid,[loX,y,-.015],[hiX,y,-.015],grey);
+  layers={grid:group(grid,'lines'),cloud:{vertices:points,mode:'points'},
+          cells:group([],'triangles',true),
+          target:{vertices:targetPoints,mode:'points',start:0,count:targetCount},
+          trace:group(trace,'lines'),...(overview?vehicles:carGeometry)};
+  renderer.upload(layers);
+  byId('time').max=Math.max(0,poses.length-1);
+  byId('time').value=targetFrames.length?targetFrames[targetFrames.length-1]:byId('time').max;
+  byId('target').disabled=!targetCount;byId('nextTarget').hidden=overview||!targetFrames.length;
+  byId('playback').hidden=!poses.length;byId('focus').disabled=!poses.length;
+  for(const id of ['vehicle','footprint','trace']) byId(id).disabled=!parts.some(p=>p.track.length);
+  const download=byId('download');
+  download.hidden=overview || (report.segments.length===1 && Boolean(report.wholeFile));
+  if(!download.hidden){download.href=active.file;download.download=active.file.split('/').pop();}
+  byId('summary').textContent=overview?number.format(active.count)+' 个实测点 · '+parts.length+' 个独立坐标系。各车模位于本区末次记录位姿。分区之间的位置与距离仅用于展示。':number.format(active.count)+' 个实测点 · 体素 '+Math.round(active.voxel*100)+' cm · '+(poses.length?number.format(poses.length)+' 个记录位姿':'此段没有可对齐的后轴位姿');
+  setView('oblique');setPose();
+}
+function cellGeometry(snapshot){
+  const vertices=[], [ox,oy]=snapshot.origin, size=snapshot.resolution;
+  for(const [encoded,color] of [[snapshot.free,[.07,.57,.49]],[snapshot.occupied,[.74,.23,.09]]]){
+    for(const id of floats(encoded,Uint16Array)){
+      const x=ox+(id%snapshot.cols)*size, y=oy+Math.floor(id/snapshot.cols)*size;
+      for(const [dx,dy] of [[0,0],[1,0],[1,1],[0,0],[1,1],[0,1]]) vertex(vertices,[x+dx*size,y+dy*size,.015],color);
+    }
+  }
+  return group(vertices,'triangles',true);
+}
+function setPose(){
+  const index=Number(byId('time').value),p=poses[index];
+  const cells=byId('environment').value==='cells', entry=gridFrames.get(index);
+  const snapshot=cells && entry && entry.cap===p?.[3]?entry:null;
+  if(displayedGrid!==snapshot){
+    layers.cells=snapshot?cellGeometry(snapshot):group([],'triangles',true);
+    renderer.upload(layers);
+    displayedGrid=snapshot;
+  }
+  byId('heightKey').hidden=cells;byId('cellsKey').hidden=!cells;
+  byId('frame').textContent=p?'CAP '+p[3]+' · 航向 '+(p[2]*180/Math.PI).toFixed(1)+'°':'';
+  let description;
+  if(active.overview){
+    description=totalTargetFrames?'整轮叠加 '+number.format(totalTargetFrames)+' 帧跟随人物的实测点。选择片段可按帧查看。':'本轮没有可与跟随人物配对的深度采样。';
+  }else{
+    const range=targetRanges.get(index);
+    layers.target.start=range?range.start:0;layers.target.count=range?range.count:0;
+    description=range?'此帧跟随人物有 '+number.format(range.count)+' 个实测点。'
+      :targetFrames.length?'此帧没有跟随人物深度采样。可点“下一帧人物点云”查看有记录的帧。'
+      :'本段没有可与跟随人物配对的深度采样。';
+  }
+  if(cells) description+=(snapshot?' 栅格边长 '+Math.round(snapshot.resolution*100)+' cm。':' 此帧没有归档栅格。');
+  byId('targetState').textContent=description;
+  frame();
+}
+const presets={oblique:[-2.1,.67],top:[-Math.PI/2,Math.PI/2],side:[-Math.PI/2,.015]};
+function setView(name){
+  view=name;[yaw,pitch]=presets[name];if(active.overview && name==='oblique') yaw=-1.68;zoom=1;panX=panY=0;focusCar=false;byId('focus').setAttribute('aria-pressed','false');
+  document.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.view===name)));
+  frame();
+}
+function visible(name,layer){
+  if(name==='cloud' && byId('environment').value==='cells') return false;
+  const flag=flags[layer.kind||name];
+  return (!flag || byId(flag).checked) && (!layer.dynamic || layer.fixedPose || poses.length);
+}
+function paint(){
+  if(!layers) return;
+  width=canvas.clientWidth;height=canvas.clientHeight;
+  if(!width || !height) return;
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  if(canvas.width!==Math.round(width*dpr)||canvas.height!==Math.round(height*dpr)){
+    canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);
+  }
+  const cs=Math.cos(yaw),sn=Math.sin(yaw),ct=Math.cos(pitch),st=Math.sin(pitch);
+  const right=[-sn,cs,0], up=[-st*cs,-st*sn,ct], eye=[ct*cs,ct*sn,st];
+  const extents=bounds.max.map((v,i)=>v-bounds.min[i]);
+  const span=axis=>Math.max(.8,axis.reduce((s,v,i)=>s+Math.abs(v)*extents[i],0));
+  const pose=poses[Number(byId('time').value)] || [0,0,0];
+  const centre=focusCar?[pose[0],pose[1],body.height*.5]:bounds.centre;
+  scale=zoom*(focusCar?Math.min(width,height)/(3*Math.max(body.height,body.length)):Math.min(width*.92/span(right),height*.89/span(up)));
+  for(const area of areas){
+    const x=area.x-centre[0],y=area.y-centre[1],z=area.z-centre[2];
+    area.element.style.left=(width/2+panX+scale*(right[0]*x+right[1]*y))+'px';
+    area.element.style.top=(height/2+panY-scale*(up[0]*x+up[1]*y+up[2]*z)+7)+'px';
+  }
+  renderer.draw({right,up,eye,centre,pose,dpr});
+  const spanM=80/scale, base=10**Math.floor(Math.log10(spanM)),ticks=spanM/base;
+  const unit=(ticks>=5?5:ticks>=2?2:1)*base;
+  byId('ruler').style.width=unit*scale+'px';byId('scaleLabel').textContent=Number(unit.toPrecision(3))+' m';
+}
+function webglRenderer(gl){
+  const vs=`attribute vec3 p,c; varying vec3 colour;
+    uniform vec3 right, up, eye, centre, vehiclePose;
+    uniform vec2 unitScale, pan; uniform float depthScale, pointSize;
+    void main(){float a=vehiclePose.z;float co=cos(a);float si=sin(a);
+      vec3 q=vec3(co*p.x-si*p.y,si*p.x+co*p.y,p.z)+vec3(vehiclePose.xy,0.)-centre;
+      gl_Position=vec4(vec2(dot(q,right),dot(q,up))*unitScale+pan,-dot(q,eye)*depthScale,1.);
+      gl_PointSize=pointSize;colour=c;}`;
+  const fs='precision mediump float; varying vec3 colour; void main(){gl_FragColor=vec4(colour,1.);}';
+  const program=gl.createProgram();
+  for(const [type,source] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){
+    const shader=gl.createShader(type);gl.shaderSource(shader,source);gl.compileShader(shader);
+    if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program,shader);
+  }
+  gl.linkProgram(program);
+  if(!gl.getProgramParameter(program,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  const attr=[gl.getAttribLocation(program,'p'),gl.getAttribLocation(program,'c')];
+  const u={};for(const k of ['right','up','eye','centre','vehiclePose','unitScale','pan','depthScale','pointSize']) u[k]=gl.getUniformLocation(program,k);
+  const modes={points:gl.POINTS,triangles:gl.TRIANGLES,lines:gl.LINES},buffers=new Map();
+  for(const a of attr) gl.enableVertexAttribArray(a);
+  return {
+    upload(groups){
+      const current=new Set(Object.values(groups).map(layer=>layer.vertices));
+      for(const [data,buffer] of buffers) if(!current.has(data)){gl.deleteBuffer(buffer);buffers.delete(data);}
+      for(const data of current){
+        if(buffers.has(data)) continue;
+        const buffer=gl.createBuffer();buffers.set(data,buffer);
+        gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+      }
+    },
+    draw({right,up,eye,centre,pose,dpr}){
+      gl.viewport(0,0,canvas.width,canvas.height);gl.clearColor(.92,.947,.953,1);
+      gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+      for(const [k,v] of Object.entries({right,up,eye,centre})) gl.uniform3fv(u[k],v);
+      gl.uniform2f(u.unitScale,2*scale/width,2*scale/height);gl.uniform2f(u.pan,2*panX/width,-2*panY/height);
+      gl.uniform1f(u.depthScale,1/(bounds.radius+1));
+      for(const [key,layer] of Object.entries(layers)){
+        if(!visible(key,layer)||layer.count===0) continue;
+        gl.uniform1f(u.pointSize,pointSize(key)*dpr);
+        gl.uniform3fv(u.vehiclePose,layer.fixedPose || (layer.dynamic?pose.slice(0,3):[0,0,0]));
+        gl.bindBuffer(gl.ARRAY_BUFFER,buffers.get(layer.vertices));
+        attr.forEach((a,i)=>gl.vertexAttribPointer(a,3,gl.FLOAT,false,24,i*12));
+        gl.drawArrays(modes[layer.mode],layer.start||0,layer.count??layer.vertices.length/6);
+      }
+    }
+  };
+}
+function pointSize(name){
+  const base=Math.min(5,Math.max(1.6,scale*active.voxel*.52));
+  return name==='target'?Math.max(3.5,base*1.4):base;
+}
+function canvasRenderer(ctx){
+  // A small software Z-buffer also lets file:// viewers without WebGL inspect
+  // the CAD. A depth comparison per pixel keeps the car behind nearer returns.
+  const prepared=new WeakMap();
+  let image, rgba, depths;
+  function prepare(layer){
+    const src=layer.vertices, shape=layer.mode==='points'?1:layer.mode==='lines'?2:3;
+    const n=src.length/6;
+    const coords=layer.coordinates || new Float32Array(n*3), colors=new Uint32Array(n/shape);
+    if(!layer.coordinates){
+      for(let i=0;i<n;i++){coords[3*i]=src[6*i];coords[3*i+1]=src[6*i+1];coords[3*i+2]=src[6*i+2];}
+    }
+    for(let f=0;f<colors.length;f++){
+      const j=6*shape*f+3;
+      colors[f]=Math.round(src[j]*255)|(Math.round(src[j+1]*255)<<8)|(Math.round(src[j+2]*255)<<16)|0xff000000;
+    }
+    return {coords,colors,indices:layer.indices,shape,projected:new Float32Array(coords.length)};
+  }
+  return {
+    upload(groups){
+      for(const layer of Object.values(groups)){
+        if(!prepared.has(layer.vertices)) prepared.set(layer.vertices,prepare(layer));
+      }
+    },
+    draw({right,up,eye,centre,pose,dpr}){
+      const w=canvas.width,h=canvas.height;
+      if(!image || image.width!==w || image.height!==h){
+        image=ctx.createImageData(w,h);rgba=new Uint32Array(image.data.buffer);depths=new Float32Array(w*h);
+      }
+      rgba.fill(0);depths.fill(-Infinity);
+      const k=scale*dpr, ox=(width/2+panX)*dpr, oy=(height/2+panY)*dpr;
+      for(const [name,layer] of Object.entries(layers)){
+        if(!visible(name,layer)||layer.count===0) continue;
+        const {coords,indices,colors,shape,projected:p}=prepared.get(layer.vertices);
+        const start=layer.start||0, end=layer.count==null?colors.length:start+layer.count;
+        const size=Math.max(1,Math.round(pointSize(name)*dpr));
+        const loc=layer.dynamic?(layer.fixedPose||pose):[0,0,0], cs=Math.cos(loc[2]),sn=Math.sin(loc[2]);
+        const tx=loc[0]-centre[0],ty=loc[1]-centre[1];
+        const startCoord=layer.count==null?0:3*start, endCoord=layer.count==null?coords.length:3*end;
+        for(let j=startCoord;j<endCoord;j+=3){
+          const x=cs*coords[j]-sn*coords[j+1]+tx, y=sn*coords[j]+cs*coords[j+1]+ty, z=coords[j+2]-centre[2];
+          p[j]=ox+k*(right[0]*x+right[1]*y);
+          p[j+1]=oy-k*(up[0]*x+up[1]*y+up[2]*z);
+          p[j+2]=eye[0]*x+eye[1]*y+eye[2]*z;
+        }
+        for(let f=start;f<end;f++){
+          const j=f*shape,a=3*(indices?indices[j]:j), ax=p[a],ay=p[a+1],az=p[a+2],c=colors[f];
+          if(shape===1){
+            const x0=Math.round(ax-size*.5),y0=Math.round(ay-size*.5);
+            if(x0+size<=0 || x0>=w || y0+size<=0 || y0>=h) continue;
+            for(let y=Math.max(0,y0);y<Math.min(y0+size,h);y++){
+              for(let x=Math.max(0,x0);x<Math.min(x0+size,w);x++){
+                const pix=y*w+x;if(az>=depths[pix]){depths[pix]=az;rgba[pix]=c;}
+              }
+            }
+            continue;
+          }
+          const b=3*(indices?indices[j+1]:j+1), bx=p[b],by=p[b+1],bz=p[b+2];
+          if(shape===2){
+            const steps=Math.max(1,Math.ceil(Math.max(Math.abs(bx-ax),Math.abs(by-ay))));
+            for(let n=0;n<=steps;n++){
+              const u=n/steps,x=Math.round(ax+u*(bx-ax)),y=Math.round(ay+u*(by-ay));
+              if(x<0||x>=w||y<0||y>=h) continue;
+              const pix=y*w+x,z=az+u*(bz-az);
+              if(z>=depths[pix]){depths[pix]=z;rgba[pix]=c;}
+            }
+            continue;
+          }
+          const d=3*(indices?indices[j+2]:j+2),dx=p[d],dy=p[d+1],dz=p[d+2];
+          const abx=bx-ax,aby=by-ay,adx=dx-ax,ady=dy-ay, area=abx*ady-aby*adx;
+          if(Math.abs(area)<.015) continue;
+          const x0=Math.max(0,Math.ceil(Math.min(ax,bx,dx)-.5)),x1=Math.min(w-1,Math.floor(Math.max(ax,bx,dx)-.5));
+          const y0=Math.max(0,Math.ceil(Math.min(ay,by,dy)-.5)),y1=Math.min(h-1,Math.floor(Math.max(ay,by,dy)-.5));
+          for(let y=y0;y<=y1;y++){
+            for(let x=x0;x<=x1;x++){
+              const px=x+.5-ax,py=y+.5-ay, s=(px*ady-py*adx)/area,t=(abx*py-aby*px)/area;
+              if(s<0||t<0||s+t>1) continue;
+              const z=az+s*(bz-az)+t*(dz-az),pix=y*w+x;
+              if(z>=depths[pix]){depths[pix]=z;rgba[pix]=c;}
+            }
+          }
+        }
+      }
+      ctx.putImageData(image,0,0);
+    }
+  };
+}
+
+function resizeZoom(f,x=width/2,y=height/2){
+  const next=Math.max(.12,Math.min(30,zoom*f)), ratio=next/zoom;
+  panX=(panX+width/2-x)*ratio-width/2+x;panY=(panY+height/2-y)*ratio-height/2+y;zoom=next;frame();
+}
+function orbit(x,y){
+  yaw-=x*.008;pitch=Math.max(-1.54,Math.min(Math.PI/2,pitch+y*.008));
+  document.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-pressed','false'));frame();
+}
+document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>setView(b.dataset.view));
+byId('reset').onclick=()=>setView('oblique');
+byId('focus').onclick=()=>{
+  focusCar=!focusCar;zoom=1;panX=panY=0;byId('focus').setAttribute('aria-pressed',String(focusCar));frame();
+};
+for(const id of ['vehicle','footprint','trace','target']) byId(id).onchange=frame;
+byId('time').oninput=setPose;
+byId('environment').onchange=()=>{
+  if(byId('environment').value==='cells' && poses.length){
+    setView('top');yaw=poses[Number(byId('time').value)][2]+Math.PI;
+  }
+  setPose();
+};
+byId('first').onclick=()=>{byId('time').value=0;setPose();};
+byId('last').onclick=()=>{byId('time').value=byId('time').max;setPose();};
+byId('nextTarget').onclick=()=>{
+  const index=Number(byId('time').value);
+  byId('time').value=targetFrames.find(value=>value>index)??targetFrames[0];
+  byId('target').checked=true;setPose();
+};
+const pointers=new Map();
+function local(e){const box=canvas.getBoundingClientRect();return [e.clientX-box.left,e.clientY-box.top];}
+const mid=(pts,i)=>(pts[0][i]+pts[1][i])/2;
+const distance=pts=>Math.hypot(pts[0][0]-pts[1][0],pts[0][1]-pts[1][1]);
+canvas.oncontextmenu=e=>e.preventDefault();
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);pointers.set(e.pointerId,local(e));};
+canvas.onpointermove=e=>{
+  if(!pointers.has(e.pointerId)) return;
+  const before=Array.from(pointers.values()), old=pointers.get(e.pointerId), pos=local(e);
+  pointers.set(e.pointerId,pos);const after=Array.from(pointers.values());
+  if(after.length===2){const d=distance(before);if(d>0) resizeZoom(distance(after)/d,mid(before,0),mid(before,1));
+    panX+=mid(after,0)-mid(before,0);panY+=mid(after,1)-mid(before,1);frame();}
+  else if(after.length===1){const x=pos[0]-old[0],y=pos[1]-old[1];
+    if(e.shiftKey||e.buttons===2||e.buttons===4){panX+=x;panY+=y;frame();}else orbit(x,y);}
+};
+for(const ev of ['pointerup','pointercancel','lostpointercapture']) canvas.addEventListener(ev,e=>pointers.delete(e.pointerId));
+canvas.addEventListener('wheel',e=>{e.preventDefault();resizeZoom(Math.exp(-Math.max(-200,Math.min(200,e.deltaY*(e.deltaMode===1?15:1)))*.002),...local(e));},{passive:false});
+canvas.onkeydown=e=>{
+  const steps={ArrowLeft:[-12,0],ArrowRight:[12,0],ArrowUp:[0,12],ArrowDown:[0,-12]};
+  if(steps[e.key]){e.preventDefault();orbit(...steps[e.key]);}
+  else if(e.key==='Home'){e.preventDefault();setView('oblique');}
+  else if(e.key==='+'||e.key==='=')resizeZoom(1.25);
+  else if(e.key==='-')resizeZoom(.8);
+};
+function selectSegment(index){
+  try{byId('error').hidden=true;loadSegment(index);}
+  catch(e){layers=null;byId('error').hidden=false;byId('error').textContent='无法显示该片段：'+e.message;}
+}
+byId('run').textContent=report.run;byId('note').textContent=report.note||'';
+if(!report.segments.length){
+  byId('empty').hidden=false;
+  if(report.note){byId('empty').textContent=report.note;byId('note').hidden=true;}
+}
+else{
+  byId('viewer').hidden=false;
+  const select=byId('segments');
+  if(report.wholeFile){
+    const link=byId('wholeDownload');link.href=report.wholeFile;link.download=report.wholeFile.split('/').pop();
+    link.textContent=report.segments.length>1?'下载全部 PLY（分区排列）':'下载整轮 PLY';link.hidden=false;
+  }
+  const overview=report.segments.length>1 && report.segments.every(s=>Number.isFinite(s.displayOffsetX));
+  if(overview){const o=document.createElement('option');o.value='-1';o.textContent='全程总览（分区排列）';select.append(o);}
+  report.segments.forEach((s,i)=>{const o=document.createElement('option');o.value=i;o.textContent=(report.segments.length===1?'全程':s.label||('片段 '+(i+1)))+' · CAP '+s.first+'–'+s.last;select.append(o);});
+  select.onchange=()=>selectSegment(Number(select.value));
+  byId('modelNote').textContent='整段点云按高度显示地面、物体和远处背景。切换到此帧实测栅格，可查看当时深度观测的占据与通行记录。亮粉色点表示同帧人物深度。';
+  try{
+    const gl=canvas.getContext('webgl',{alpha:false,antialias:true});
+    renderer=gl?webglRenderer(gl):canvasRenderer(canvas.getContext('2d'));
+    carGeometry=vehicleGeometry();selectSegment(overview?-1:0);
+  }catch(e){byId('error').hidden=false;byId('error').textContent='无法建立三维画布：'+e.message;}
+  window.addEventListener('resize',frame);
+}
+</script></body></html>

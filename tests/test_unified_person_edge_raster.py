@@ -1,0 +1,65 @@
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+
+import numpy as np
+
+from attue import live_mapping as mapping, raster_native
+from attue.evidence_map import person_contour_edges
+from test_live_mapping import H, W, MOUNT, frame
+
+
+class PersonEdgeRasterTests(unittest.TestCase):
+    def setUp(self):
+        self.depth = np.full((H, W), 3000, np.uint16)
+        self.depth[120:346, 264:395] = 1600
+        self.depth[236:246, 260:265] = 2000  # ambiguous surface just beside the torso
+        self.packet = frame(1, self.depth, self.depth, boxes=((.4, .18, .68, .90),))
+
+    def test_ambiguous_edge_only_changes_history_admission(self):
+        original = mapping.prepare_current(self.packet, MOUNT)
+        layers, evidence = mapping.prepare_current_with_edges(self.packet, MOUNT)
+        self.assertIsNotNone(evidence)
+        rows, cols = evidence.cells.T
+        self.assertTrue((original[1][rows, cols] == 1).all())
+        self.assertTrue((layers[1][rows, cols] == -1).all())
+        self.assertTrue((layers[0][rows, cols] == 1).all())
+        np.testing.assert_array_equal(layers[0], original[0])
+        np.testing.assert_array_equal(layers[2], original[2])
+        geom = mapping.pc.camera_geometry(self.packet.binding, self.depth.shape)
+        ray = mapping.pc.registered_ray(262, 242, geom)
+        point = mapping.pc.to_base(np.r_[ray, 1.]*2., MOUNT)
+        self.assertTrue(np.isclose(evidence.points, point).all(axis=1).any())
+        self.assertFalse(evidence.points.flags.writeable)
+        with patch.object(raster_native, "kernel", None):
+            reference, ref_evidence = mapping.prepare_current_with_edges(self.packet, MOUNT)
+        for a, b in zip(layers, reference):
+            np.testing.assert_array_equal(a, b)
+        np.testing.assert_array_equal(evidence.points, ref_evidence.points)
+        np.testing.assert_array_equal(evidence.cells, ref_evidence.cells)
+
+    def test_same_ground_cell_chair_leg_at_other_height_remains_static(self):
+        _, edge = mapping.prepare_current_with_edges(self.packet, MOUNT)
+        self.depth[358:366, 260:265] = 2000  # independent obstacle near floor
+        layers, with_chair = mapping.prepare_current_with_edges(self.packet, MOUNT)
+        rows, cols = edge.cells.T
+        self.assertTrue((layers[1][rows, cols] == 1).all())
+        self.assertIsNone(with_chair)
+        for boxes in ((), None):
+            packet = replace(self.packet, person_boxes=boxes)
+            base = mapping.prepare_current(packet, MOUNT)
+            with_edges, evidence = mapping.prepare_current_with_edges(packet, MOUNT)
+            self.assertIsNone(evidence)
+            for a, b in zip(base, with_edges):
+                np.testing.assert_array_equal(a, b)
+
+    def test_single_background_speck_and_holes_do_not_form_edge_witness(self):
+        person = np.zeros((12, 12), bool)
+        person[4:8, 4:6] = True
+        depth = np.where(person, 1.6, 0.)
+        depth[5, 6] = 1.8
+        depth[5, 8] = 3.
+        windows = [(None, None, (slice(0, 12), slice(0, 12)))]
+        self.assertIsNone(person_contour_edges(depth, person, windows))
+        depth[6, 8] = 3.
+        self.assertTrue(person_contour_edges(depth, person, windows)[5, 6])

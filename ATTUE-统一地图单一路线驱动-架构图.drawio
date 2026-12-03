@@ -1,0 +1,706 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="app.diagrams.net" type="device" compressed="false">
+  <diagram id="attue-1" name="系统架构与车姿入图">
+    <mxGraphModel dx="1600" dy="1120" grid="0" gridSize="10" guides="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1600" pageHeight="1120" math="0" shadow="0" background="#F5F7F8">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="elem0" parent="1" style="rounded=0;arcSize=0;fillColor=#F5F7F8;strokeColor=none;strokeWidth=1.5;locked=1;" vertex="1">
+          <mxGeometry x="0" y="0" width="1600" height="1120" as="geometry" />
+        </mxCell>
+        <mxCell id="elem1" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=18;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="ATTUE    /    未知环境主动目标追踪 · 设计提案">
+          <mxGeometry x="54" y="25" width="558" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem2" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=44;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="统一地图驱动的目标追踪">
+          <mxGeometry x="54" y="54" width="1240" height="63.8" as="geometry" />
+        </mxCell>
+        <mxCell id="elem3" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=21;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="统一模型持续更新车姿、目标和环境，生成唯一的全局路线。运控按自己的时钟将路线转成连续轮速。">
+          <mxGeometry x="54" y="121" width="1460" height="30.45" as="geometry" />
+        </mxCell>
+        <mxCell id="elem4" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=17;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="2026.11.30">
+          <mxGeometry x="1305" y="33" width="170" height="24.65" as="geometry" />
+        </mxCell>
+        <mxCell id="elem5" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=17;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="1 / 2">
+          <mxGeometry x="1480" y="33" width="85" height="24.65" as="geometry" />
+        </mxCell>
+        <mxCell id="elem6" parent="1" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#C9D5D9;strokeWidth=1.5;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="54" y="166" as="sourcePoint" />
+            <mxPoint x="1546" y="166" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem7" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=20;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="输入观测">
+          <mxGeometry x="56" y="185" width="80" height="29.0" as="geometry" />
+        </mxCell>
+        <mxCell id="elem8" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=20;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="地图内完成定位、目标投影和路线生成">
+          <mxGeometry x="505" y="185" width="340" height="29.0" as="geometry" />
+        </mxCell>
+        <mxCell id="target" parent="1" style="group;recursiveResize=0;" vertex="1" connectable="1">
+          <mxGeometry x="54" y="235" width="370" height="169" as="geometry" />
+        </mxCell>
+        <mxCell id="elem9" parent="target" style="rounded=1;arcSize=8;fillColor=#FFFFFF;strokeColor=#C9D5D9;strokeWidth=1.7;" vertex="1">
+          <mxGeometry x="0" y="0" width="370" height="169" as="geometry" />
+        </mxCell>
+        <mxCell id="elem10" parent="target" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=27;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="目标会话">
+          <mxGeometry x="22" y="17" width="108" height="39.15" as="geometry" />
+        </mxCell>
+        <mxCell id="elem11" parent="target" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="RGB 检测与配准深度给出目标点。">
+          <mxGeometry x="22" y="65" width="329" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem12" parent="target" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="先发目标观测、采集时刻和会话号，">
+          <mxGeometry x="22" y="97" width="329" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem13" parent="target" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="身份复核随后更新。">
+          <mxGeometry x="22" y="128" width="329" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="body" parent="1" style="group;recursiveResize=0;" vertex="1" connectable="1">
+          <mxGeometry x="54" y="443" width="370" height="165" as="geometry" />
+        </mxCell>
+        <mxCell id="elem14" parent="body" style="rounded=1;arcSize=9;fillColor=#FFFFFF;strokeColor=#C9D5D9;strokeWidth=1.7;" vertex="1">
+          <mxGeometry x="0" y="0" width="370" height="165" as="geometry" />
+        </mxCell>
+        <mxCell id="elem15" parent="body" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#235982;fontSize=25;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="车身与环境观测">
+          <mxGeometry x="22" y="16" width="175" height="36.25" as="geometry" />
+        </mxCell>
+        <mxCell id="elem16" parent="body" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=19;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="RGB-D、IMU 与左右轮编码器">
+          <mxGeometry x="22" y="62" width="323" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="elem17" parent="body" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="分别提供环境几何、姿态线索">
+          <mxGeometry x="22" y="94" width="324" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem18" parent="body" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="和实际走过的距离、转角。">
+          <mxGeometry x="22" y="125" width="324" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="map" parent="1" style="group;recursiveResize=0;" vertex="1" connectable="1">
+          <mxGeometry x="503" y="231" width="1043" height="410" as="geometry" />
+        </mxCell>
+        <mxCell id="elem19" parent="map" style="rounded=1;arcSize=3;fillColor=#FFFFFF;strokeColor=#89BBB3;strokeWidth=1.7;" vertex="1">
+          <mxGeometry x="0" y="0" width="1043" height="410" as="geometry" />
+        </mxCell>
+        <mxCell id="elem20" parent="map" style="rounded=1;arcSize=19;fillColor=#EAF5F1;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="2" y="2" width="1039" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="elem21" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=31;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="统一地图模型">
+          <mxGeometry x="22" y="12" width="186" height="44.949999999999996" as="geometry" />
+        </mxCell>
+        <mxCell id="elem22" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=19;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="同一坐标系 · 各观测独立更新">
+          <mxGeometry x="682" y="20" width="337" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="elem23" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=22;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="车身位置与航向">
+          <mxGeometry x="22" y="83" width="470" height="31.9" as="geometry" />
+        </mxCell>
+        <mxCell id="elem24" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="以传感器时间估计车姿，保留时间序列。">
+          <mxGeometry x="22" y="116" width="475" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem25" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="轮速和陀螺短时推算，视觉定位校正漂移。">
+          <mxGeometry x="22" y="143" width="475" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem26" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#C9D5D9;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="22" y="175" as="sourcePoint" />
+            <mxPoint x="489" y="175" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem27" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=22;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="目标点与跟随站位">
+          <mxGeometry x="22" y="183" width="470" height="31.9" as="geometry" />
+        </mxCell>
+        <mxCell id="elem28" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="用拍到目标那一刻的车姿和相机外参投影。">
+          <mxGeometry x="22" y="216" width="475" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem29" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="按设定跟距选可达站位，作为跟随终点。">
+          <mxGeometry x="22" y="243" width="475" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem30" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#C9D5D9;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="22" y="275" as="sourcePoint" />
+            <mxPoint x="489" y="275" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem31" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=22;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="持续生成全局路线">
+          <mxGeometry x="22" y="283" width="470" height="31.9" as="geometry" />
+        </mxCell>
+        <mxCell id="elem32" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="实测障碍影响路线，未知格保留未知。">
+          <mxGeometry x="22" y="316" width="475" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem33" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="跟随、绕行、失见搜索共用一个路线出口。">
+          <mxGeometry x="22" y="343" width="475" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem34" parent="map" style="rounded=1;arcSize=2;fillColor=#F5F9F8;strokeColor=#D4EBE5;strokeWidth=1.4;" vertex="1">
+          <mxGeometry x="515" y="78" width="502" height="308" as="geometry" />
+        </mxCell>
+        <mxCell id="elem35" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="537" y="118" as="sourcePoint" />
+            <mxPoint x="537" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem36" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="569" y="118" as="sourcePoint" />
+            <mxPoint x="569" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem37" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="601" y="118" as="sourcePoint" />
+            <mxPoint x="601" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem38" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="633" y="118" as="sourcePoint" />
+            <mxPoint x="633" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem39" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="665" y="118" as="sourcePoint" />
+            <mxPoint x="665" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem40" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="697" y="118" as="sourcePoint" />
+            <mxPoint x="697" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem41" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="729" y="118" as="sourcePoint" />
+            <mxPoint x="729" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem42" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="761" y="118" as="sourcePoint" />
+            <mxPoint x="761" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem43" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="793" y="118" as="sourcePoint" />
+            <mxPoint x="793" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem44" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="825" y="118" as="sourcePoint" />
+            <mxPoint x="825" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem45" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="857" y="118" as="sourcePoint" />
+            <mxPoint x="857" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem46" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="889" y="118" as="sourcePoint" />
+            <mxPoint x="889" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem47" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="921" y="118" as="sourcePoint" />
+            <mxPoint x="921" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem48" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="953" y="118" as="sourcePoint" />
+            <mxPoint x="953" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem49" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="985" y="118" as="sourcePoint" />
+            <mxPoint x="985" y="367" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem50" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="532" y="119" as="sourcePoint" />
+            <mxPoint x="1002" y="119" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem51" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="532" y="151" as="sourcePoint" />
+            <mxPoint x="1002" y="151" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem52" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="532" y="183" as="sourcePoint" />
+            <mxPoint x="1002" y="183" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem53" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="532" y="215" as="sourcePoint" />
+            <mxPoint x="1002" y="215" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem54" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="532" y="247" as="sourcePoint" />
+            <mxPoint x="1002" y="247" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem55" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="532" y="279" as="sourcePoint" />
+            <mxPoint x="1002" y="279" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem56" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="532" y="311" as="sourcePoint" />
+            <mxPoint x="1002" y="311" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem57" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#E4EEEB;strokeWidth=1;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="532" y="343" as="sourcePoint" />
+            <mxPoint x="1002" y="343" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem58" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=16;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="同一张地图的俯视示意">
+          <mxGeometry x="535" y="87" width="160" height="23.2" as="geometry" />
+        </mxCell>
+        <mxCell id="elem59" parent="map" style="rounded=1;arcSize=12;fillColor=#AAB9BA;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="575" y="200" width="197" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="elem60" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#2F474C;fontSize=17;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="障碍物">
+          <mxGeometry x="637" y="204" width="51" height="24.65" as="geometry" />
+        </mxCell>
+        <mxCell id="elem61" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#086A63;strokeWidth=5;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="628" y="317" as="sourcePoint" />
+            <mxPoint x="869" y="159" as="targetPoint" />
+            <Array as="points">
+              <mxPoint x="647" y="302" />
+              <mxPoint x="666" y="293" />
+              <mxPoint x="687" y="288" />
+              <mxPoint x="712" y="287" />
+              <mxPoint x="740" y="287" />
+              <mxPoint x="762" y="284" />
+              <mxPoint x="777" y="279" />
+              <mxPoint x="792" y="270" />
+              <mxPoint x="804" y="259" />
+              <mxPoint x="815" y="245" />
+              <mxPoint x="825" y="228" />
+              <mxPoint x="831" y="210" />
+              <mxPoint x="835" y="194" />
+              <mxPoint x="842" y="180" />
+              <mxPoint x="853" y="168" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem62" parent="map" style="rounded=1;arcSize=42;fillColor=#FFFFFF;strokeColor=#086A63;strokeWidth=3;" vertex="1">
+          <mxGeometry x="862" y="152" width="14" height="14" as="geometry" />
+        </mxCell>
+        <mxCell id="elem63" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=16;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="跟随站位">
+          <mxGeometry x="792" y="114" width="64" height="23.2" as="geometry" />
+        </mxCell>
+        <mxCell id="elem64" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#635487;strokeWidth=1.7;dashed=1;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="874" y="155" as="sourcePoint" />
+            <mxPoint x="925" y="126" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem65" parent="map" style="rounded=1;arcSize=46;fillColor=#635487;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="920" y="118" width="15" height="15" as="geometry" />
+        </mxCell>
+        <mxCell id="elem66" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#635487;fontSize=16;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="目标">
+          <mxGeometry x="940" y="114" width="32" height="23.2" as="geometry" />
+        </mxCell>
+        <mxCell id="elem67" parent="map" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#235982;strokeWidth=3;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="602" y="319" as="sourcePoint" />
+            <mxPoint x="602" y="319" as="targetPoint" />
+            <Array as="points">
+              <mxPoint x="624" y="299" />
+              <mxPoint x="644" y="322" />
+              <mxPoint x="622" y="343" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem68" parent="map" style="rounded=0;html=0;endArrow=block;endFill=1;startArrow=none;strokeColor=#235982;strokeWidth=3;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="623" y="321" as="sourcePoint" />
+            <mxPoint x="656" y="291" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem69" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#235982;fontSize=16;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="车身位置与航向">
+          <mxGeometry x="538" y="345" width="112" height="23.2" as="geometry" />
+        </mxCell>
+        <mxCell id="elem70" parent="map" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=15;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="绿色曲线为全局路线">
+          <mxGeometry x="829" y="337" width="135" height="21.75" as="geometry" />
+        </mxCell>
+        <mxCell id="elem71" parent="1" source="target" target="map" style="rounded=0;html=0;endArrow=block;endFill=1;startArrow=none;strokeColor=#086A63;strokeWidth=3;dashed=0;exitX=1.00000;exitY=0.57396;exitPerimeter=0;entryX=0.00000;entryY=0.24634;entryPerimeter=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="424" y="332" as="sourcePoint" />
+            <mxPoint x="500" y="332" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem72" parent="1" source="body" target="map" style="rounded=0;html=0;endArrow=block;endFill=1;startArrow=none;strokeColor=#235982;strokeWidth=3;dashed=0;exitX=1.00000;exitY=0.52121;exitPerimeter=0;entryX=0.00000;entryY=0.72683;entryPerimeter=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="424" y="529" as="sourcePoint" />
+            <mxPoint x="500" y="529" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem73" parent="1" source="map" target="feed" style="rounded=0;html=0;endArrow=block;endFill=1;startArrow=none;strokeColor=#086A63;strokeWidth=3.1;dashed=0;exitX=0.28476;exitY=1.00000;exitPerimeter=0;entryX=0.51270;entryY=0.00000;entryPerimeter=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="800" y="641" as="sourcePoint" />
+            <mxPoint x="276" y="747" as="targetPoint" />
+            <Array as="points">
+              <mxPoint x="800" y="676" />
+              <mxPoint x="276" y="676" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem74" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=19;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="路线异步发布。车姿独立刷新，运控每个周期都可读取。">
+          <mxGeometry x="324" y="683" width="1100" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="feed" parent="1" style="group;recursiveResize=0;" vertex="1" connectable="1">
+          <mxGeometry x="54" y="749" width="433" height="201" as="geometry" />
+        </mxCell>
+        <mxCell id="elem75" parent="feed" style="rounded=1;arcSize=7;fillColor=#EAF5F1;strokeColor=#D4EBE5;strokeWidth=1.7;" vertex="1">
+          <mxGeometry x="0" y="0" width="433" height="201" as="geometry" />
+        </mxCell>
+        <mxCell id="elem76" parent="feed" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=26;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="唯一路线接口">
+          <mxGeometry x="22" y="16" width="156" height="37.699999999999996" as="geometry" />
+        </mxCell>
+        <mxCell id="elem77" parent="feed" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=20;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="会话号、路线版本、坐标系与参考车姿">
+          <mxGeometry x="22" y="62" width="389" height="29.0" as="geometry" />
+        </mxCell>
+        <mxCell id="elem78" parent="feed" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=19;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="路径点 / 转向段、可执行终点与期限">
+          <mxGeometry x="22" y="96" width="390" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="elem79" parent="feed" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=18;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="同一接口可替换、缩短或撤销路线。">
+          <mxGeometry x="22" y="149" width="390" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="ctrl" parent="1" style="group;recursiveResize=0;" vertex="1" connectable="1">
+          <mxGeometry x="578" y="749" width="535" height="201" as="geometry" />
+        </mxCell>
+        <mxCell id="elem80" parent="ctrl" style="rounded=1;arcSize=7;fillColor=#183C45;strokeColor=none;strokeWidth=1.7;" vertex="1">
+          <mxGeometry x="0" y="0" width="535" height="201" as="geometry" />
+        </mxCell>
+        <mxCell id="elem81" parent="ctrl" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#FFFFFF;fontSize=27;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="路线跟踪与轮速交接">
+          <mxGeometry x="22" y="16" width="243" height="39.15" as="geometry" />
+        </mxCell>
+        <mxCell id="elem82" parent="ctrl" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#B9DDD7;fontSize=23;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="20 Hz">
+          <mxGeometry x="425" y="21" width="115" height="33.35" as="geometry" />
+        </mxCell>
+        <mxCell id="elem83" parent="ctrl" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#FFFFFF;fontSize=20;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="根据实测车姿、车速和沿程进度选前视点。">
+          <mxGeometry x="22" y="63" width="490" height="29.0" as="geometry" />
+        </mxCell>
+        <mxCell id="elem84" parent="ctrl" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#FFFFFF;fontSize=19;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="新路线从可达位置接入，承接当前线速与角速。">
+          <mxGeometry x="22" y="98" width="490" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="elem85" parent="ctrl" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#B9DDD7;fontSize=18;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="每周期只由此处生成一对左右轮速。">
+          <mxGeometry x="22" y="150" width="490" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="drive" parent="1" style="group;recursiveResize=0;" vertex="1" connectable="1">
+          <mxGeometry x="1202" y="749" width="344" height="201" as="geometry" />
+        </mxCell>
+        <mxCell id="elem86" parent="drive" style="rounded=1;arcSize=7;fillColor=#EBF2F9;strokeColor=#C8DBEA;strokeWidth=1.7;" vertex="1">
+          <mxGeometry x="0" y="0" width="344" height="201" as="geometry" />
+        </mxCell>
+        <mxCell id="elem87" parent="drive" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#235982;fontSize=25;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="驱动器与车轮">
+          <mxGeometry x="21" y="16" width="150" height="36.25" as="geometry" />
+        </mxCell>
+        <mxCell id="elem88" parent="drive" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=19;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="串口回执确认指令已收到。">
+          <mxGeometry x="21" y="65" width="303" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="elem89" parent="drive" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=19;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="编码器记录动作真正的进度。">
+          <mxGeometry x="21" y="100" width="307" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="elem90" parent="drive" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=17;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="暂停、急停、驱动故障可中止。">
+          <mxGeometry x="21" y="152" width="306" height="24.65" as="geometry" />
+        </mxCell>
+        <mxCell id="elem91" parent="1" source="feed" target="ctrl" style="rounded=0;html=0;endArrow=block;endFill=1;startArrow=none;strokeColor=#086A63;strokeWidth=3;dashed=0;exitX=1.00000;exitY=0.50249;exitPerimeter=0;entryX=0.00000;entryY=0.50249;entryPerimeter=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="487" y="850" as="sourcePoint" />
+            <mxPoint x="575" y="850" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem92" parent="1" source="ctrl" target="drive" style="rounded=0;html=0;endArrow=block;endFill=1;startArrow=none;strokeColor=#235982;strokeWidth=3;dashed=0;exitX=1.00000;exitY=0.50249;exitPerimeter=0;entryX=0.00000;entryY=0.50249;entryPerimeter=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1113" y="850" as="sourcePoint" />
+            <mxPoint x="1199" y="850" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem93" parent="1" source="drive" target="ctrl" style="rounded=0;html=0;endArrow=block;endFill=1;startArrow=none;strokeColor=#235982;strokeWidth=3;dashed=0;exitX=0.49128;exitY=1.00000;exitPerimeter=0;entryX=0.51963;entryY=1.00000;entryPerimeter=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="1371" y="950" as="sourcePoint" />
+            <mxPoint x="856" y="953" as="targetPoint" />
+            <Array as="points">
+              <mxPoint x="1371" y="1001" />
+              <mxPoint x="856" y="1001" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem94" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#235982;fontSize=18;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="实测轮速与转角反馈">
+          <mxGeometry x="970" y="1007" width="162" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem95" parent="1" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#C9D5D9;strokeWidth=1.5;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="54" y="1062" as="sourcePoint" />
+            <mxPoint x="1546" y="1062" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem96" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=16;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="地图持续刷新。障碍处理与路线有效性由统一模型维护，电机写入只消费执行器给出的轮速。">
+          <mxGeometry x="54" y="1075" width="1040" height="23.2" as="geometry" />
+        </mxCell>
+        <mxCell id="elem97" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=16;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="设计提案  /  对应 ATTUE 差速跟随车">
+          <mxGeometry x="1123" y="1075" width="422" height="23.2" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="attue-2" name="连续交接与运行边界">
+    <mxGraphModel dx="1600" dy="1120" grid="0" gridSize="10" guides="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1600" pageHeight="1120" math="0" shadow="0" background="#F5F7F8">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="elem0" parent="1" style="rounded=0;arcSize=0;fillColor=#F5F7F8;strokeColor=none;strokeWidth=1.5;locked=1;" vertex="1">
+          <mxGeometry x="0" y="0" width="1600" height="1120" as="geometry" />
+        </mxCell>
+        <mxCell id="elem1" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=18;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="ATTUE    /    未知环境主动目标追踪 · 设计提案">
+          <mxGeometry x="54" y="25" width="558" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem2" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=44;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="如何让慢一拍的路线接上正在走的车">
+          <mxGeometry x="54" y="54" width="1240" height="63.8" as="geometry" />
+        </mxCell>
+        <mxCell id="elem3" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=21;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="同向接替示例。下列轮速仅用于说明时序，单位为 RPM。50 毫秒是控制周期，全局路线按观测异步更新。">
+          <mxGeometry x="54" y="121" width="1460" height="30.45" as="geometry" />
+        </mxCell>
+        <mxCell id="elem4" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=17;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="2026.11.30">
+          <mxGeometry x="1305" y="33" width="170" height="24.65" as="geometry" />
+        </mxCell>
+        <mxCell id="elem5" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=17;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="2 / 2">
+          <mxGeometry x="1480" y="33" width="85" height="24.65" as="geometry" />
+        </mxCell>
+        <mxCell id="elem6" parent="1" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#C9D5D9;strokeWidth=1.5;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="54" y="166" as="sourcePoint" />
+            <mxPoint x="1546" y="166" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem7" parent="1" style="rounded=1;arcSize=8;fillColor=#183C45;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="54" y="196" width="198" height="47" as="geometry" />
+        </mxCell>
+        <mxCell id="elem8" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#FFFFFF;fontSize=20;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="控制时刻">
+          <mxGeometry x="68" y="205" width="80" height="29.0" as="geometry" />
+        </mxCell>
+        <mxCell id="elem9" parent="1" style="rounded=1;arcSize=8;fillColor=#183C45;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="254" y="196" width="328" height="47" as="geometry" />
+        </mxCell>
+        <mxCell id="elem10" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#FFFFFF;fontSize=20;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="0 ms">
+          <mxGeometry x="268" y="205" width="80" height="29.0" as="geometry" />
+        </mxCell>
+        <mxCell id="elem11" parent="1" style="rounded=1;arcSize=8;fillColor=#183C45;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="584" y="196" width="331" height="47" as="geometry" />
+        </mxCell>
+        <mxCell id="elem12" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#FFFFFF;fontSize=20;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="50 ms">
+          <mxGeometry x="598" y="205" width="100" height="29.0" as="geometry" />
+        </mxCell>
+        <mxCell id="elem13" parent="1" style="rounded=1;arcSize=8;fillColor=#183C45;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="917" y="196" width="311" height="47" as="geometry" />
+        </mxCell>
+        <mxCell id="elem14" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#FFFFFF;fontSize=20;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="100 ms">
+          <mxGeometry x="931" y="205" width="120" height="29.0" as="geometry" />
+        </mxCell>
+        <mxCell id="elem15" parent="1" style="rounded=1;arcSize=8;fillColor=#183C45;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="1230" y="196" width="314" height="47" as="geometry" />
+        </mxCell>
+        <mxCell id="elem16" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#FFFFFF;fontSize=20;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="150 ms">
+          <mxGeometry x="1244" y="205" width="120" height="29.0" as="geometry" />
+        </mxCell>
+        <mxCell id="elem17" parent="1" style="rounded=1;arcSize=5;fillColor=#D4EBE5;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="54" y="246" width="198" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem18" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=18;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="地图与路线">
+          <mxGeometry x="67" y="257" width="175" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem19" parent="1" style="rounded=1;arcSize=5;fillColor=#FFFFFF;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="254" y="246" width="328" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem20" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="路线 A 已接纳">
+          <mxGeometry x="267" y="257" width="305" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem21" parent="1" style="rounded=1;arcSize=5;fillColor=#FFFFFF;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="584" y="246" width="331" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem22" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="模型计算新路线 B">
+          <mxGeometry x="597" y="257" width="308" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem23" parent="1" style="rounded=1;arcSize=5;fillColor=#FFFFFF;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="917" y="246" width="311" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem24" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="B 到达，可从当前位置接入">
+          <mxGeometry x="930" y="257" width="288" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem25" parent="1" style="rounded=1;arcSize=5;fillColor=#FFFFFF;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="1230" y="246" width="314" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem26" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="过时的 A 再次到达">
+          <mxGeometry x="1243" y="257" width="291" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem27" parent="1" style="rounded=1;arcSize=5;fillColor=#D4EBE5;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="54" y="299" width="198" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem28" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=18;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="执行器">
+          <mxGeometry x="67" y="310" width="175" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem29" parent="1" style="rounded=1;arcSize=5;fillColor=#FFFFFF;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="254" y="299" width="328" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem30" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="沿 A 前进">
+          <mxGeometry x="267" y="310" width="305" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem31" parent="1" style="rounded=1;arcSize=5;fillColor=#FFFFFF;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="584" y="299" width="331" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem32" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="在 A 的剩余范围内续行">
+          <mxGeometry x="597" y="310" width="308" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem33" parent="1" style="rounded=1;arcSize=5;fillColor=#FFFFFF;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="917" y="299" width="311" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem34" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="承接已有轮速，切入 B">
+          <mxGeometry x="930" y="310" width="288" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem35" parent="1" style="rounded=1;arcSize=5;fillColor=#FFFFFF;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="1230" y="299" width="314" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem36" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="继续 B，丢弃过时更新">
+          <mxGeometry x="1243" y="310" width="291" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem37" parent="1" style="rounded=1;arcSize=5;fillColor=#D4EBE5;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="54" y="352" width="198" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem38" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=18;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="左 / 右轮指令">
+          <mxGeometry x="67" y="363" width="175" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem39" parent="1" style="rounded=1;arcSize=5;fillColor=#EBF2F9;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="254" y="352" width="328" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem40" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=21;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="14 / 10">
+          <mxGeometry x="267" y="363" width="305" height="30.45" as="geometry" />
+        </mxCell>
+        <mxCell id="elem41" parent="1" style="rounded=1;arcSize=5;fillColor=#EBF2F9;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="584" y="352" width="331" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem42" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=21;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="15 / 11">
+          <mxGeometry x="597" y="363" width="308" height="30.45" as="geometry" />
+        </mxCell>
+        <mxCell id="elem43" parent="1" style="rounded=1;arcSize=5;fillColor=#EBF2F9;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="917" y="352" width="311" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem44" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=21;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="16 / 12">
+          <mxGeometry x="930" y="363" width="288" height="30.45" as="geometry" />
+        </mxCell>
+        <mxCell id="elem45" parent="1" style="rounded=1;arcSize=5;fillColor=#EBF2F9;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="1230" y="352" width="314" height="51" as="geometry" />
+        </mxCell>
+        <mxCell id="elem46" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=21;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="17 / 13">
+          <mxGeometry x="1243" y="363" width="291" height="30.45" as="geometry" />
+        </mxCell>
+        <mxCell id="elem47" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=26;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="统一模型与运控之间的四个约定">
+          <mxGeometry x="54" y="431" width="364" height="37.699999999999996" as="geometry" />
+        </mxCell>
+        <mxCell id="time" parent="1" style="group;recursiveResize=0;" vertex="1" connectable="1">
+          <mxGeometry x="54" y="484" width="736" height="141" as="geometry" />
+        </mxCell>
+        <mxCell id="elem48" parent="time" style="rounded=1;arcSize=10;fillColor=#FFFFFF;strokeColor=#D4EBE5;strokeWidth=1.7;" vertex="1">
+          <mxGeometry x="0" y="0" width="736" height="141" as="geometry" />
+        </mxCell>
+        <mxCell id="elem49" parent="time" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=23;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="按采集时刻入图">
+          <mxGeometry x="18" y="10" width="699" height="33.35" as="geometry" />
+        </mxCell>
+        <mxCell id="elem50" parent="time" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=19;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="目标在相机前方时，即使车身随后右转，也按拍摄当时的车姿投影。">
+          <mxGeometry x="18" y="55" width="701" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="elem51" parent="time" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="车姿图标按最新估计更新。定位换段时先对齐坐标，再接续旧路线。">
+          <mxGeometry x="18" y="91" width="701" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="handoff" parent="1" style="group;recursiveResize=0;" vertex="1" connectable="1">
+          <mxGeometry x="810" y="484" width="736" height="141" as="geometry" />
+        </mxCell>
+        <mxCell id="elem52" parent="handoff" style="rounded=1;arcSize=10;fillColor=#FFFFFF;strokeColor=#C8DBEA;strokeWidth=1.7;" vertex="1">
+          <mxGeometry x="0" y="0" width="736" height="141" as="geometry" />
+        </mxCell>
+        <mxCell id="elem53" parent="handoff" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#235982;fontSize=23;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="按执行进度交接">
+          <mxGeometry x="18" y="10" width="699" height="33.35" as="geometry" />
+        </mxCell>
+        <mxCell id="elem54" parent="handoff" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=19;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="同一会话内按版本接纳，空队列、重复或迟到的旧路线不改变当前进度。">
+          <mxGeometry x="18" y="55" width="701" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="elem55" parent="handoff" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="从车身前方可达段接入。路线需反向时按实测轮速减速过零。">
+          <mxGeometry x="18" y="91" width="701" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="invalidate" parent="1" style="group;recursiveResize=0;" vertex="1" connectable="1">
+          <mxGeometry x="54" y="648" width="736" height="141" as="geometry" />
+        </mxCell>
+        <mxCell id="elem56" parent="invalidate" style="rounded=1;arcSize=10;fillColor=#FFFFFF;strokeColor=#EED6CB;strokeWidth=1.7;" vertex="1">
+          <mxGeometry x="0" y="0" width="736" height="141" as="geometry" />
+        </mxCell>
+        <mxCell id="elem57" parent="invalidate" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#983F2B;fontSize=23;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="障碍变化走同一条路线通道">
+          <mxGeometry x="18" y="10" width="699" height="33.35" as="geometry" />
+        </mxCell>
+        <mxCell id="elem58" parent="invalidate" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=19;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="若实测障碍挡住路线，模型立即缩短可执行终点或撤销受影响段。">
+          <mxGeometry x="18" y="55" width="701" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="elem59" parent="invalidate" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="撤销优先送达。只有基于新障碍状态重算的路线才能恢复该路段。">
+          <mxGeometry x="18" y="91" width="701" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="loss" parent="1" style="group;recursiveResize=0;" vertex="1" connectable="1">
+          <mxGeometry x="810" y="648" width="736" height="141" as="geometry" />
+        </mxCell>
+        <mxCell id="elem60" parent="loss" style="rounded=1;arcSize=10;fillColor=#FFFFFF;strokeColor=#DFD9EA;strokeWidth=1.7;" vertex="1">
+          <mxGeometry x="0" y="0" width="736" height="141" as="geometry" />
+        </mxCell>
+        <mxCell id="elem61" parent="loss" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#635487;fontSize=23;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="同一模型负责失见搜索">
+          <mxGeometry x="18" y="10" width="699" height="33.35" as="geometry" />
+        </mxCell>
+        <mxCell id="elem62" parent="loss" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=19;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="相机持续出帧时，从最后一次真实目击计时。短时按最后方向生成搜索段。">
+          <mxGeometry x="18" y="55" width="701" height="27.55" as="geometry" />
+        </mxCell>
+        <mxCell id="elem63" parent="loss" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="建议失见达 10 秒后将目的地改为可达观察点。接回后改回跟随站位。">
+          <mxGeometry x="18" y="91" width="701" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem64" parent="1" style="rounded=1;arcSize=5;fillColor=#E6EEEC;strokeColor=none;strokeWidth=1.5;" vertex="1">
+          <mxGeometry x="54" y="817" width="1492" height="202" as="geometry" />
+        </mxCell>
+        <mxCell id="elem65" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#086A63;fontSize=23;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="零速的判据">
+          <mxGeometry x="75" y="834" width="115" height="33.35" as="geometry" />
+        </mxCell>
+        <mxCell id="elem66" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#132E39;fontSize=21;fontStyle=1;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="路线重算、地图普通刷新、等待身份复核，都不能单独产生停车指令。">
+          <mxGeometry x="259" y="836" width="1250" height="30.45" as="geometry" />
+        </mxCell>
+        <mxCell id="elem67" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#354F5A;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="到达保持距离且已回中、当前路线余程耗尽、路线被撤销且无替代、暂停或关键硬件故障，均可记录为有因停车。">
+          <mxGeometry x="259" y="887" width="1254" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem68" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#354F5A;fontSize=18;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="验收时同时看停车原因、整对轮速回执和编码器。用实测的路线更新与交付长尾，校准可执行余程和减速时机。">
+          <mxGeometry x="259" y="934" width="1254" height="26.099999999999998" as="geometry" />
+        </mxCell>
+        <mxCell id="elem69" parent="1" style="rounded=0;html=0;endArrow=none;endFill=1;startArrow=none;strokeColor=#C9D5D9;strokeWidth=1.5;dashed=0;" edge="1">
+          <mxGeometry relative="1" as="geometry">
+            <mxPoint x="54" y="1062" as="sourcePoint" />
+            <mxPoint x="1546" y="1062" as="targetPoint" />
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="elem70" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=16;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="路线可用余程必须容纳重算与交付期间的行程和制动距离。余量见底时应先平滑收速。">
+          <mxGeometry x="54" y="1075" width="1040" height="23.2" as="geometry" />
+        </mxCell>
+        <mxCell id="elem71" parent="1" style="text;html=0;whiteSpace=nowrap;overflow=visible;align=left;verticalAlign=middle;fontFamily=Noto Sans CJK SC;fontColor=#516873;fontSize=16;fontStyle=0;strokeColor=none;fillColor=none;spacing=0;" vertex="1" value="10 秒为设计起点，待同场景实车验证。">
+          <mxGeometry x="1123" y="1075" width="422" height="23.2" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
