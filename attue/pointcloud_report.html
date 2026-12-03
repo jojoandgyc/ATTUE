@@ -145,7 +145,7 @@ function loadSegment(index){
   const overview=index<0, selected=overview?report.segments:[report.segments[index]];
   const parts=selected.map(seg=>{
     const xyz=floats(seg.points);
-    if(xyz.length!==seg.count*3 || !seg.count) throw new Error('该片段的点数与记录不一致。');
+    if(!Number.isInteger(seg.count) || seg.count<0 || xyz.length!==seg.count*3) throw new Error('该片段的点数与记录不一致。');
     const offset=overview?seg.displayOffsetX:0;
     if(!Number.isFinite(offset)) throw new Error('分区排列缺少显示偏移。');
     return {seg,xyz,offset,track:seg.poses||[]};
@@ -166,13 +166,18 @@ function loadSegment(index){
   targetRanges=new Map();targetFrames=[];totalTargetFrames=0;
   const samples=[];
   let targetCount=0;
-  for(const [i,{xyz,offset,seg}] of parts.entries()){
+  for(const [i,{xyz,offset,seg,track}] of parts.entries()){
     let partMinX=Infinity, partMaxX=-Infinity, partMinY=Infinity;
     for(let j=0;j<xyz.length;j+=3){
       const x=xyz[j]+offset;include(x,xyz[j+1],xyz[j+2]);
       partMinX=Math.min(partMinX,x);partMaxX=Math.max(partMaxX,x);partMinY=Math.min(partMinY,xyz[j+1]);
     }
     if(overview){
+      if(!xyz.length){
+        for(const [x,y] of track){
+          partMinX=Math.min(partMinX,x+offset);partMaxX=Math.max(partMaxX,x+offset);partMinY=Math.min(partMinY,y);
+        }
+      }
       const element=document.createElement('span');element.className='area-label';element.textContent=(i+1)+' · CAP '+seg.first+'–'+seg.last;
       labels.append(element);areas.push({element,x:(partMinX+partMaxX)/2,y:partMinY,z:0});
     }
@@ -187,8 +192,10 @@ function loadSegment(index){
       targetCount+=sample.count;totalTargetFrames++;
     }
   }
-  low=Math.floor(min[2]*10)/10;high=Math.max(low+.1,Math.ceil(max[2]*10)/10);
-  byId('heightRange').textContent=low.toFixed(1)+' → '+high.toFixed(1);
+  if(active.count){
+    low=Math.floor(min[2]*10)/10;high=Math.max(low+.1,Math.ceil(max[2]*10)/10);
+    byId('heightRange').textContent=low.toFixed(1)+' → '+high.toFixed(1);
+  }
   const targetPoints=new Float32Array(6*targetCount);
   let write=0;
   for(const {coords,offset} of samples){
@@ -262,7 +269,7 @@ function setPose(){
     renderer.upload(layers);
     displayedGrid=snapshot;
   }
-  byId('heightKey').hidden=cells;byId('cellsKey').hidden=!cells;
+  byId('heightKey').hidden=cells || !active.count;byId('cellsKey').hidden=!cells;
   byId('frame').textContent=p?'CAP '+p[3]+' · 航向 '+(p[2]*180/Math.PI).toFixed(1)+'°':'';
   let description;
   if(active.overview){
@@ -518,6 +525,9 @@ if(!report.segments.length){
 }
 else{
   byId('viewer').hidden=false;
+  if(Number.isFinite(report.maxEnvironmentHeightM)){
+    byId('environment').options[0].textContent='环境点云 ≤ '+report.maxEnvironmentHeightM.toFixed(2)+' 米';
+  }
   const select=byId('segments');
   if(report.wholeFile){
     const link=byId('wholeDownload');link.href=report.wholeFile;link.download=report.wholeFile.split('/').pop();

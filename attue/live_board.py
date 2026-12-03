@@ -190,7 +190,7 @@ def preflight(root, *, ir_stop_enabled=True):
         importlib.import_module(name)
     from .live_mapping import MappingWorker
     from .perception import _mount_parameters
-    from .live_pointcloud import LivePointCloud
+    from .live_pointcloud import MAX_ENVIRONMENT_HEIGHT_M
     from .live_session import Navigation
     from .live_control import SPEED_PAIR_MIN_INTERVAL_S
     from .electronic_parking import MAX_PARKING_HOLD_S, PARKING_CURRENT_A, PARK_STOP_REASONS, TIMED_PARK_REASON
@@ -225,7 +225,8 @@ def preflight(root, *, ir_stop_enabled=True):
                 floor_witness_heights_m=floor_witness_heights(mount,mount['max_ground_height_m']),
                 follow_shadow_enabled=False,follow_shadow_actuation=False,
                 visual_trace=False,contact_trace=False,contact_trace_policy=CONTACT_TRACE_POLICY,
-                coarse_pointcloud_enabled=True,scene_archive_enabled=True,
+                coarse_pointcloud_enabled=True,coarse_pointcloud_max_environment_height_m=MAX_ENVIRONMENT_HEIGHT_M,
+                scene_archive_enabled=True,
                 vio_archive_enabled=parser.getboolean("continuous_follow","gemini_vio_record"),
                 wheel_feedback_schedule="independent_deadline",wheel_feedback_period_ms=round(WHEEL_FEEDBACK_PERIOD_S*1000),
                 output_root=str(ROOT/"runs"),
@@ -964,7 +965,8 @@ def main(argv=None):
         if args.trace_contact:
             cfg.info.update(contact_trace=True,contact_trace_policy=CONTACT_TRACE_POLICY)
         if args.no_pointcloud:
-            cfg.info.update(coarse_pointcloud_enabled=False,coarse_pointcloud_path=None,coarse_pointcloud_status=None)
+            cfg.info.update(coarse_pointcloud_enabled=False,coarse_pointcloud_max_environment_height_m=None,
+                            coarse_pointcloud_path=None,coarse_pointcloud_status=None)
         if args.no_scene_archive:
             cfg.info["scene_archive_enabled"]=False
         if args.no_vio_archive:

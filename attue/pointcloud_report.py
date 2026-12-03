@@ -51,7 +51,7 @@ def _rows(path, warnings=None):
         warnings.append(f"{path.name} 有 {skipped} 条不完整记录，已跳过。")
 
 
-def _read_xyz(folder, meta):
+def _read_xyz(folder, meta, *, allow_empty=False):
     name = meta["file"]
     if not re.fullmatch(r"global\.ply|segment-[0-9]+\.ply", name):
         raise ValueError(f"unexpected cloud filename: {name}")
@@ -70,7 +70,7 @@ def _read_xyz(folder, meta):
                 [x for x in header[2:] if not x.startswith("comment ")] != expected):
             raise ValueError(f"{name}: PLY format or count differs from status.json")
         points = np.fromfile(stream, dtype="<f4")
-    if points.size != n*3 or not n or not np.isfinite(points).all():
+    if points.size != n*3 or (not n and not allow_empty) or not np.isfinite(points).all():
         raise ValueError(f"{name}: incomplete or invalid measured XYZ")
     return points.reshape(-1, 3)
 
@@ -90,7 +90,7 @@ def _load_segments(run, status):
 
     for index, m in enumerate(status["segments"]):
         try:
-            xyz = _read_xyz(folder, m)
+            xyz = _read_xyz(folder, m, allow_empty=status.get("max_environment_height_m") is not None)
         except (OSError, ValueError, KeyError) as exc:
             errors.append(f'片段 {index+1} 读取失败（{exc}）')
             continue
@@ -210,7 +210,7 @@ def _grid_snapshots(run, group, warnings):
     return snapshots
 
 
-def _write_ply(path, run_name, clouds, offsets):
+def _write_ply(path, run_name, clouds, offsets, *, height_limit=None):
     # Extra component ID and reversible display offset let PLY viewers show all
     # the measurements without overlaying two unregistered local origins.
     palette = np.array([[.216,.455,.659], [.243,.667,.635], [.863,.761,.361], [.796,.455,.345]])
@@ -218,6 +218,8 @@ def _write_ply(path, run_name, clouds, offsets):
     header = ["ply", "format binary_little_endian 1.0",
               f"comment ATTUE run {run_name}", "comment metres; X forward Y left Z up; environment RGB encodes relative height",
               "comment RGB 255 20 147 identifies measured follow-target samples accumulated over time"]
+    if height_limit is not None:
+        header.append(f"comment environment samples capped at {height_limit:.2f} m in vehicle Z before voxel fusion")
     if len(clouds)>1:
         header += ["comment DISCONNECTED components arranged for display only; subtract offset_x to recover local XYZ"]
     for i, offset in enumerate(offsets):
@@ -228,17 +230,18 @@ def _write_ply(path, run_name, clouds, offsets):
     with path.open("wb") as output:
         output.write(("\n".join(header)+"\n").encode("ascii", errors="replace"))
         for i,((xyz, targets), offset) in enumerate(zip(clouds, offsets)):
-            rows = np.empty(len(xyz), dtype=layout)
-            rows["xyz"] = xyz
-            rows["xyz"][:, 0] += offset
-            lo = math.floor(float(xyz[:,2].min())*10)/10
-            hi = max(lo+.1, math.ceil(float(xyz[:,2].max())*10)/10)
-            bins = np.clip((xyz[:,2]-lo)*3/(hi-lo), 0, 3)
-            slot = np.minimum(bins.astype(int),2)
-            frac = (bins-slot)[:,None]
-            rows["rgb"] = np.rint(255*(palette[slot]*(1-frac) + palette[slot+1]*frac))
-            rows["component"] = i+1
-            rows.tofile(output)
+            if len(xyz):
+                rows = np.empty(len(xyz), dtype=layout)
+                rows["xyz"] = xyz
+                rows["xyz"][:, 0] += offset
+                lo = math.floor(float(xyz[:,2].min())*10)/10
+                hi = max(lo+.1, math.ceil(float(xyz[:,2].max())*10)/10)
+                bins = np.clip((xyz[:,2]-lo)*3/(hi-lo), 0, 3)
+                slot = np.minimum(bins.astype(int),2)
+                frac = (bins-slot)[:,None]
+                rows["rgb"] = np.rint(255*(palette[slot]*(1-frac) + palette[slot+1]*frac))
+                rows["component"] = i+1
+                rows.tofile(output)
             for sample in targets:
                 person = np.empty(len(sample.xyz), dtype=layout)
                 person["xyz"] = sample.xyz
@@ -268,13 +271,22 @@ def _build(run, stage, mount, body, wheel_model):
                    axle_from_rear=body["rear"], camera_x=mount.get("camera_x_m", 1.),
                    camera_y=mount.get("camera_y_m", 0.), camera_z=mount.get("camera_height_m", .93))
     report = dict(run=run.name, vehicle=vehicle, segments=[], wholeFile=PLY)
+    height_limit = status.get("max_environment_height_m")
+    if height_limit is not None:
+        report["maxEnvironmentHeightM"] = height_limit
     observations, offsets = [], []
     for i, group in enumerate(groups, start=1):
         xyz, poses, breaks, targets = _component(group)
-        layers = [xyz, *(sample.xyz for sample in targets)]
-        xmin = min(float(layer[:,0].min()) for layer in layers)
+        x_layers = [sample.xyz[:,0] for sample in targets]
+        if len(xyz):
+            x_layers.append(xyz[:,0])
+        else:
+            # Keep the vehicle and its trajectory in a separate display region
+            # even when the entire environment lies above the recording limit.
+            x_layers.append(np.array([p[0] for p in poses]))
+        xmin = min(float(xs.min()) for xs in x_layers)
         offset = 0. if i==1 else edge+2.-xmin
-        edge = max(float(layer[:,0].max()) for layer in layers) + offset
+        edge = max(float(xs.max()) for xs in x_layers) + offset
         offsets.append(offset)
         observations.append((xyz, targets))
         filename = PLY
@@ -283,7 +295,7 @@ def _build(run, stage, mount, body, wheel_model):
                 filename = group[0][0]["meta"]["file"]
             else:
                 filename = f"aligned-component-{i:04d}.ply"
-                _write_ply(stage/filename, run.name, [(xyz, targets)], [0.])
+                _write_ply(stage/filename, run.name, [(xyz, targets)], [0.], height_limit=height_limit)
         report["segments"].append(dict(label="整轮" if len(groups)==1 else f"独立片段 {i}/{len(groups)}",
             file=filename, displayOffsetX=offset,
             points=_encode_xyz(xyz),
@@ -296,6 +308,8 @@ def _build(run, stage, mount, body, wheel_model):
         count = sum(len(xyz) for xyz, _ in observations)
         frames = sum(len(samples) for _, samples in observations)
         note = f"本轮记录 {count:,} 个环境点。"
+        if height_limit is not None:
+            note += f"环境点按车体坐标限高 {height_limit:.2f} 米，人物点独立保存。"
         if frames:
             total = sum(len(t.xyz) for _, samples in observations for t in samples)
             note += f"另有 {frames} 帧、{total:,} 个人物采样点，亮粉色表示这些帧中跟随目标的实测深度。"
@@ -308,7 +322,7 @@ def _build(run, stage, mount, body, wheel_model):
     if status.get("error"):
         warnings.append("点云记录异常："+str(status["error"]))
     report["note"] = " ".join([note, *warnings])
-    _write_ply(stage/PLY, run.name, observations, offsets)
+    _write_ply(stage/PLY, run.name, observations, offsets, height_limit=height_limit)
     template = (ASSETS/"pointcloud_report.html").read_text()
     token = "__REPORT_JSON__"
     if template.count(token) != 1:

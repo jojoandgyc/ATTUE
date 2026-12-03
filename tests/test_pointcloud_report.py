@@ -14,11 +14,13 @@ def read_page(page):
     return json.JSONDecoder().raw_decode(data)[0]
 
 
-def simulate_recording(run, frames):
+def simulate_recording(run, frames, *, points=None):
     run.mkdir()
     # Exercise the real recorder, frame changes, pose flush and close without a device.
     writer = LivePointCloud(run/"pointcloud", {}, frame_interval_s=0.)
-    with patch("attue.live_pointcloud._points", return_value=np.array([[1., .3, 1.], [2., 1., 2.]])):
+    if points is None:
+        points = [[1., .3, 1.], [2., 1., 1.3]]
+    with patch("attue.live_pointcloud._points", return_value=np.asarray(points, dtype=float)):
         writer.start()
         for cap, stamp, gen, x, y, yaw in frames:
             pkt = SimpleNamespace(camera_generation=gen, cap=cap, depth_exposure_s=stamp, person_boxes=[])
@@ -72,7 +74,7 @@ def test_connected_segments_transform_cloud_and_vehicle_together(tmp_path):
         page = report.generate_report(run, mount={'camera_height_m':.93})
     group, = read_page(page)["segments"]
     xyz = np.frombuffer(base64.b64decode(group['points']),'<f4').reshape(-1,3)
-    np.testing.assert_allclose(xyz[2:], [[.7,3,1],[0,4,2]],atol=1e-6)
+    np.testing.assert_allclose(xyz[2:], [[.7,3,1],[0,4,1.3]],atol=1e-6)
     np.testing.assert_allclose(group["poses"][-1],[1.,2.,np.pi/2,7])
     assert group["breaks"] == [1]
 
@@ -84,12 +86,26 @@ def test_older_run_without_track_and_initial_exposure_scene(tmp_path):
     (cloud/'axle_poses.jsonl').unlink()
     s = json.loads((cloud/'status.json').read_text())
     del s['segments'][0]['first_epoch_pose']
+    s.pop('max_environment_height_m', None)
     (cloud/'status.json').write_text(json.dumps(s))
+    # Simulate a pre-filter archive that contains a measured 2 m endpoint.
+    ply = cloud/s['segments'][0]['file']
+    header, binary = ply.read_bytes().split(b'end_header\n', 1)
+    header = b''.join(line for line in header.splitlines(keepends=True)
+                      if not line.startswith(b'comment environment Z'))
+    xyz = np.frombuffer(binary, dtype='<f4').reshape(-1, 3).copy()
+    xyz[-1, 2] = 2.
+    ply.write_bytes(header + b'end_header\n' + xyz.tobytes())
     (run/'scenes').mkdir()
     (run/'scenes/index.jsonl').write_text(''.join(json.dumps(dict(cap=cap, depth_exposure_s=t,
          camera_generation=1,epoch=0,pose=[x,0.,0.]))+'\n' for cap,t,x in [(2,1.2,3.),(3,1.4,4.)]))
-    g, = read_page(report.generate_report(run))['segments']
+    page = report.generate_report(run)
+    doc = read_page(page)
+    g, = doc['segments']
     assert g['poses'] == [[0.,0.,0.,1],[1.,0.,0.,2],[2.,0.,0.,3]]
+    assert doc.get('maxEnvironmentHeightM') is None
+    _, rows = ply_content(page.with_name(report.PLY))
+    assert rows['xyz'][:,2].max() == 2.
 
 
 def test_empty_session_reports_no_measurements(tmp_path):
@@ -99,6 +115,58 @@ def test_empty_session_reports_no_measurements(tmp_path):
     doc=read_page(page)
     assert doc["segments"]==[] and "未保存" in doc['note']
     assert len(ply_content(page.with_name(report.PLY))[1])==0
+
+
+def test_ceiling_only_run_retains_vehicle_and_grid_with_empty_ply(tmp_path):
+    run = tmp_path/"run_ceiling"
+    simulate_recording(run, [(5,1.,1,0.,0.,0.), (7,1.4,1,.2,0.,0.)],
+                       points=[[2.,0.,2.]])
+    scenes = run/"scenes"
+    scenes.mkdir()
+    scene = dict(cap=7, camera_generation=1, epoch=0, depth_exposure_s=1.4,
+                 pose=[.2,0.,0.], origin=[0.,0.], resolution=.05)
+    (scenes/"index.jsonl").write_text(json.dumps(scene)+"\n")
+    np.savez(scenes/"1-7-cells.npz", current=np.array([[0,1]], dtype=np.int8))
+
+    page = report.generate_report(run)
+    doc = read_page(page)
+    group, = doc['segments']
+    assert doc['maxEnvironmentHeightM'] == 1.4 and 'vehicleMesh' in doc
+    assert group['count'] == 0 and not group['points'] and not group['targets']
+    assert group['poses'] == [[0.,0.,0.,5],[.2,0.,0.,7]]
+    snap, = group['gridSnapshots']
+    assert snap['poseIndex'] == 1
+    assert np.frombuffer(base64.b64decode(snap['occupied']), '<u2').tolist() == [1]
+    header, rows = ply_content(page.with_name(group['file']))
+    assert 'element vertex 0' in header and len(rows) == 0
+
+
+def test_ceiling_only_components_keep_above_cap_person_in_ply_and_report(tmp_path):
+    run = tmp_path/"run_ceiling_person"
+    simulate_recording(run, [(1,1.,1,0.,0.,0.), (5,2.,2,0.,0.,0.)],
+                       points=[[2.,0.,2.]])
+    head = np.array([[2.,.2,1.85]], dtype='<f4')
+
+    def measured(_run, parts, _mount):
+        parts[1]['targets'] = {2.: head}
+
+    with patch('attue.report_target_cloud.extract_target_clouds', side_effect=measured):
+        page = report.generate_report(run, mount={'camera_height_m':.93})
+    empty, person = read_page(page)['segments']
+    assert empty['count'] == person['count'] == 0
+    assert empty['poses'][0][3] == 1 and person['poses'][0][3] == 5
+    assert not empty['targets']
+    sample, = person['targets']
+    assert (sample['poseIndex'], sample['cap'], sample['count']) == (0,5,1)
+    np.testing.assert_array_equal(
+        np.frombuffer(base64.b64decode(sample['points']), '<f4').reshape(-1,3), head)
+    header, rows = ply_content(page.with_name(empty['file']))
+    assert 'element vertex 0' in header and len(rows) == 0
+    for name, offset, component in [(person['file'],0.,1), (report.PLY,person['displayOffsetX'],2)]:
+        header, rows = ply_content(page.with_name(name))
+        assert 'element vertex 1' in header and rows['component'].tolist() == [component]
+        np.testing.assert_array_equal(rows['rgb'], [report.TARGET_RGB])
+        np.testing.assert_allclose(rows['xyz'], head + [offset,0.,0.], atol=1e-6)
 
 
 def test_recorded_cells_stay_in_their_own_exposure_and_axle_frame(tmp_path):

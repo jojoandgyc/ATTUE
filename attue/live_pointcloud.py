@@ -21,6 +21,9 @@ from .map_depth_filter import NEAR_MM, isolated_samples
 from .perception import camera_geometry, registered_ray, to_base
 from .spatial_frames import compose_planar as _compose, inverse_planar as _inverse
 
+# Height above the chassis ground plane: 1.25 m body plus 0.15 m clearance.
+MAX_ENVIRONMENT_HEIGHT_M = 1.40
+
 
 @lru_cache(maxsize=3)
 def _rays(geom, stride):
@@ -256,6 +259,9 @@ class LivePointCloud:
         xyz = _points(frame.packet, self.mount, self.stride, self.max_range)
         if len(xyz) == 0:
             raise ValueError("no retained sampled depth endpoints")
+        # Filter before voxel selection so a ceiling return cannot displace a
+        # lower obstacle in the same voxel. An all-high frame still has a pose.
+        xyz = xyz[xyz[:, 2] <= MAX_ENVIRONMENT_HEIGHT_M]
         if self._deferred is not None:
             pending, pts = self._deferred
             self._deferred = None
@@ -278,6 +284,7 @@ class LivePointCloud:
         xyz = np.asarray(list(self._cells.values()), dtype="<f4").reshape(-1,3)
         header = ("ply\nformat binary_little_endian 1.0\n"
                   "comment measured depth endpoints; axle frame x forward y left z up; units metres\n"
+                  f"comment environment Z <= {MAX_ENVIRONMENT_HEIGHT_M:.2f} m before voxel fusion\n"
                   f"comment last_cap {seg['last_cap']} last_exposure {seg['last_exposure']}\n"
                   f"element vertex {len(xyz)}\nproperty float x\nproperty float y\nproperty float z\nend_header\n")
         def write(stream):
@@ -299,7 +306,8 @@ class LivePointCloud:
                     last_rejection=self.last_rejection,last_bridge_error=self.last_bridge_error,
                     units="metres", initial_voxel_m=self.voxel_m,
                     max_voxels_per_segment=self.max_voxels, sample_stride_px=self.stride,
-                    max_optical_z_m=self.max_range, segments=self._segments,
+                    max_optical_z_m=self.max_range, max_environment_height_m=MAX_ENVIRONMENT_HEIGHT_M,
+                    segments=self._segments,
                     coverage="Sampled measured endpoints only; missing space is unobserved. Known person boxes are excluded; unmasked frames may include movers.",
                     alignment="Relative RGB-D poses. Same-camera resets require continuous measured wheels or verified static RGB-D overlap; see bridges.jsonl. Separate PLYs have unrelated origins.",
                     **stats)
