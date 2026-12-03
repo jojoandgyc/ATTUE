@@ -96,6 +96,11 @@ def _same_motion(before, after):
                                            execution_budget=before.execution_budget) == before)
 
 
+def _confirmed_still(motion):
+    return (motion is not None and motion.acknowledged_motion == (0., 0., 0.)
+            and motion.velocity == 0. and motion.yaw_rate == 0. and motion.peak_rpm == 0.)
+
+
 @dataclass(frozen=True)
 class _AwaitedWheels:
     sampled_at: float
@@ -1177,7 +1182,7 @@ class UnifiedRoutePlanner:
         withdrawals and new jobs a turn even when inputs change continuously.
         """
         checked_motion = None
-        previous_pose = None
+        previous_sweep_pose = None
         for attempt in range(MAX_PUBLICATION_PASSES):
             # Only the global publisher checks this mailbox. A full-route
             # retry can yield to a usable first edge between sweep passes.
@@ -1205,7 +1210,12 @@ class UnifiedRoutePlanner:
             if contact is not initial_contact:
                 self._trace_plan("deferred", data, geometry, reason="newer_contact_during_check")
                 initial_contact = contact
-            rest = route_remainder(path, pose) if path.segments else None
+            # At a confirmed standstill there is no braking arc. Review the
+            # entire fixed first edge so a new pose can join anywhere on it.
+            # Once the wheels move, their own remainder and braking sweeps apply.
+            fixed_first_leg = candidate is not None and _confirmed_still(motion)
+            sweep_pose = path.start if fixed_first_leg else pose
+            rest = route_remainder(path, sweep_pose) if path.segments else None
             measured = replace(geometry, clearance=path.clearance_m) if geometry else None
             reason = None
             brakes = braking_sweeps(motion, now)
@@ -1229,7 +1239,7 @@ class UnifiedRoutePlanner:
                         retained_contact=retained_contact, sources=tuple(view for view, _ in views))
                     if allowed:
                         reason = None
-            changed_join = previous_pose is not None and pose != previous_pose
+            changed_join = previous_sweep_pose is not None and sweep_pose != previous_sweep_pose
             if reason is None and rest and measured and (
                     ((geometry is not checked_geometry or changed_join) and not _path_clear(measured, *rest))
                     or any(not measured.safe(at, arc) for at, arc in brakes)):
@@ -1244,7 +1254,7 @@ class UnifiedRoutePlanner:
                 known = {(id(view), until) for view, until in checked_windows} if not changed_join else set()
                 checked_views = tuple(view for view, until in views if (id(view), until) in known
                                       or (candidate is not None and view is candidate.frame))
-                hit = pending_route_contact(path, pose, motion, views, now, checked=checked_views,
+                hit = pending_route_contact(path, sweep_pose, motion, views, now, checked=checked_views,
                                             checked_brakes=bool(attempt and motion is checked_motion))
                 if hit is not None:
                     reason = 'new_depth_blocks_candidate'
@@ -1270,17 +1280,29 @@ class UnifiedRoutePlanner:
                 fresh = self._publication_motion(data, self.clock())
                 # Timestamp-only wheel updates certify the same fixed sweeps.
                 same_motion = _same_motion(motion, fresh)
+                if (not same_motion and fixed_first_leg and reason is None and _confirmed_still(fresh)
+                        and fresh.feedback_at >= motion.feedback_at):
+                    same_motion = checked_leg_join(candidate.motion, fresh, candidate.start, candidate.segment,
+                                                   path.clearance_m) is not None
                 if (self._geometry is geometry and self._near_contact is contact
                         and same_views and same_motion
                         and (fresh is not None or latest.pose == pose)):
                     yield reason, geometry, fresh
                     return
+                if candidate is not None and attempt + 1 == MAX_PUBLICATION_PASSES:
+                    self._trace_plan("first_leg_review_exhausted", data, geometry,
+                                     source_cap=candidate.frame.cap, passes=attempt + 1,
+                                     history_changed=self._geometry is not geometry,
+                                     retained_contact_changed=self._near_contact is not contact,
+                                     unverified_new_depth=not same_views,
+                                     wheel_update_requires_review=not same_motion,
+                                     pose_changed_without_wheels=fresh is None and latest.pose != pose)
                 if reason is None:
                     checked_geometry, checked_motion = geometry, motion
                     checked_windows = views
                 else:
                     checked_windows = ()
-                previous_pose = pose
+                previous_sweep_pose = sweep_pose
         with self._cv:
             yield 'publication_inputs_busy', self._geometry, self._motion
 

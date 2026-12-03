@@ -7,12 +7,70 @@ import pytest
 from attue.planner import Pose, Segment
 from attue.unified_execution import GlobalRoute
 from attue.unified_routes import (
-    UnifiedRoutePlanner, _LocalCandidate, _near_goal_legs, check_current_leg,
+    UnifiedRoutePlanner, _LocalCandidate, _MapHistory, _near_goal_legs, check_current_leg,
     continuation_deadline, pending_route_contact,
 )
 from test_unified_first_leg import stopped
 from test_unified_routes import SCOPE, frame, goal, wait_for
 from test_near_route_compatibility import before_publish, global_route
+
+
+@pytest.mark.parametrize("update", ["stationary_pose", "near_wall", "history_wall", "off_path",
+                                    "stale_feedback", "braking_motion"])
+def test_stopped_first_leg_joins_during_pose_updates(update):
+    """CAP1923 pattern: pose keeps changing during the sweep after a confirmed stop."""
+    clock, published = [10.0], []
+    planner = UnifiedRoutePlanner(published.append, clock=lambda: clock[0])
+    start = Pose(0., 0., 0.)
+    g = goal()
+    planner.submit(g, None, session_id='run', epoch=SCOPE, pose=start)
+    still = stopped(9.99)
+    planner.set_motion(still)
+    source = frame(at=9.95)
+    planner.submit_near_map(source, epoch=SCOPE)
+    wanted = _near_goal_legs(g, start)[0]
+    leg, _, _ = check_current_leg(still, start, wanted, source, None, clock[0], clearance=.1)
+    assert leg is not None
+    deadline, _ = continuation_deadline(source, still, g)
+    candidate = _LocalCandidate(planner._input, source, start, leg, deadline,
+                                planner._fence, still, None, .1, None)
+    # At review the pose already projects 1.5 cm along the leg. A subsequent
+    # correction can put it back at the start while both wheels remain at zero.
+    planner.set_motion(stopped(10., pose=Pose(.015, 0., 0.)))
+    passes = []
+
+    def update_while_checking(*args, **kwargs):
+        hit = pending_route_contact(*args, **kwargs)
+        passes.append(args[1])
+        clock[0] += .01
+        pose = Pose(0., 0., -.001 * len(passes))
+        if update == "off_path":
+            pose = Pose(0., .3, 0.)
+        fresh = stopped(clock[0], pose=pose)
+        if update == "stale_feedback":
+            fresh = replace(fresh, feedback_at=clock[0]-.2)
+        if update in ("near_wall", "history_wall", "braking_motion") and len(passes) == 1:
+            wall = frame(at=clock[0])
+            # A wall ahead clips the first leg. The rear cell is outside
+            # that leg and is hit only by the new reverse braking sweep.
+            col = 16 if update == "braking_motion" else 32
+            wall.cells[50, col] = 1
+            if update == "near_wall":
+                planner.submit_near_map(wall, epoch=SCOPE)
+            else:
+                planner._geometry = _MapHistory(.1).update(wall, SCOPE, 1)
+        if update == "braking_motion":
+            fresh = replace(fresh, acknowledged_motion=(-.35, 0., 24.))
+        planner.set_motion(fresh)
+        return hit
+
+    with patch('attue.unified_routes.pending_route_contact', update_while_checking):
+        accepted = planner._offer_first_leg(candidate)
+    if update == "stationary_pose":
+        assert accepted and len(published) == 1 and passes == [start]
+        assert published[0].segments == (leg,) and published[0].start == start
+    else:
+        assert not accepted and not published
 
 
 @pytest.mark.parametrize('change', ['same_target', 'no_new_candidate', 'wall_then_hole', 'new_owner',
@@ -105,15 +163,27 @@ def test_a_replan_cannot_clear_the_braking_witness_but_new_depth_can(monkeypatch
         wait_for(lambda: any(r.reason == 'near_route_obstructed' for r in routes))
         stop = next(r for r in routes if r.reason == 'near_route_obstructed')
         p.set_motion(braking, replan=True)
-        wait_for(lambda: any(e.get('phase') == 'discarded' and e.get('reason') == 'near_obstacle_retained'
+        wait_for(lambda: any(e.get('phase') == 'discarded' and e.get('reason') in ('near_obstacle_retained', 'superseded')
                              for e in events) or any(r.segments and r.revision > stop.revision for r in routes))
         assert not any(r.segments and r.revision > stop.revision for r in routes)
-        # From measured standstill a pivot behind the cell is a usable
-        # detour. Its complete swept body and stopping envelope miss the wall.
-        p.set_motion(stopped(10.))
         pivot = GlobalRoute('run', SCOPE, 0, p._map_revision, context['pose'], (Segment(0., -.20),), 10.8)
-        with p._checked_publication(pivot, p._input, p._fence, p._geometry) as (reason, _, _):
-            assert reason is None
+
+        def pivot_checked(expected_reason):
+            with p._cv:
+                data, fence, geometry = p._input, p._fence, p._geometry
+            with p._checked_publication(pivot, data, fence, geometry) as (reason, _, _):
+                # The publisher may still be applying the previous stop. A
+                # geometric answer is available once that handoff completes.
+                if reason == 'authority_changed':
+                    return False
+                assert reason == expected_reason
+                return True
+
+        # Even if the older solve was superseded, the retained witness must
+        # block the moving braking envelope. At rest the pivot clears it.
+        wait_for(lambda: pivot_checked('near_obstacle_retained'))
+        p.set_motion(stopped(10.))
+        wait_for(lambda: pivot_checked(None))
         assert p._near_contact is not None
         # Current depth explicitly sees the cell free. The same path and the
         # same acknowledged braking envelope are eligible on the new evidence.

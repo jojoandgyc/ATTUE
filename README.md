@@ -20,6 +20,8 @@ ATTUE 是为现有 Gemini 335、RK3588 和双轮差速小车建立的独立工�
 
 诊断首段交接时，`near_check_timing` 中的 `candidate_ready` 表示几何候选就绪。正式发布见 `first_leg_published`，其中 `source_cap` 是近场深度帧，`cap` 是目标帧。用 `route_revision` 对应 `attue_route_tracking.revision` 和 `attue_write.execution_id` 可追到控制请求及双轮回执。
 
+双轮实测和已确认指令均为零时，发布线程校验首段从原始起点起的完整扫掠区。复核期间车姿有小幅修正，可用最新车姿检查能否接入同一段。若连续四次复核仍未能提交，`first_leg_review_exhausted` 记录最后一次复核期间哪些输入发生变化，便于区分地图、近障和轮速交接造成的等待。
+
 在有有效深度返回的帧中，前进、倒车和原地转向都允许扫过未知格和近地盲区。地图保留原始观测标记，因此新图中的未知格不能抹掉此前实测且仍有效的障碍。若旧路线已到期且双轮已经停稳，新深度可以直接交给全局规划器复核剩余路段。恢复事件 `global_remainder_review` 记录采用的深度帧和结果。
 
 检查 `attue_world_target`、`attue_global_route`、`attue_route_tracking` 和 `attue_write` 可分别看到目标、已提交路线、控制请求与双轮回执。编码器实测记录在 `attue_feedback`。启动检查中的 `local_curve_role=global_solver_hint` 标识此版路线交接逻辑。

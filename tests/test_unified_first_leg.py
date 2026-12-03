@@ -424,7 +424,9 @@ def test_planning_after_slow_route_check_reads_latest_target_and_map():
             release.set()
             wait_for(lambda: any(row.get('phase') == 'queued' and row.get('cap') == 438 and
                                  row.get('map_revision') == 3 for row in entries[after:]))
-            assert not any(row.get('reason') == 'target_expired' and row.get('cap') == 100
+            # An older solver answer can finish after CAP438 was queued and
+            # be discarded. New planning decisions must use the current CAP.
+            assert not any(row.get('phase') in ('queued', 'waiting') and row.get('cap') == 100
                            for row in entries[after:])
             assert planner.error is None
         finally:
