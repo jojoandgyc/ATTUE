@@ -52,8 +52,8 @@ def test_unfused_full_depth_supplies_the_coarse_route_with_no_local_candidate(ki
             assert release.wait(4.)
         return original(history, observation, *args)
 
-    def observe_offer(data, history, raw, fence):
-        offer(data, history, raw, fence)
+    def observe_offer(data, history, raw, fence, offer_first_leg):
+        offer(data, history, raw, fence, offer_first_leg)
         if raw is not None and raw.cap == 200:
             checked.set()
 
@@ -160,4 +160,47 @@ def test_coarse_route_commit_rechecks_depth_arriving_during_sweep_and_uses_origi
         finally:
             release_sweep.set()
             release_history.set()
+            planner.close()
+
+
+def test_new_obstacle_in_tail_lets_global_publisher_deliver_ready_first_leg_on_retry():
+    clock, log = [9.], []
+    swept, resume, allow_fusion = (threading.Event() for _ in range(3))
+    planner = UnifiedRoutePlanner(lambda r: log.append(('published', r.reason)), clock=lambda: clock[0],
+                                  trace=lambda _, **r: log.append((r.get('phase'), r.get('reason'))))
+    update = _MapHistory.update
+
+    def fuse(history, raw, *args):
+        if raw.stamp == 9.95:
+            assert allow_fusion.wait(4.)
+        return update(history, raw, *args)
+
+    def check(*args):
+        result = raw_supports_rolling_sweeps(*args)
+        swept.set()
+        assert resume.wait(4.)
+        return result
+
+    with patch.object(_MapHistory, 'update', fuse), patch('attue.unified_routes.raw_supports_rolling_sweeps', check):
+        planner.start()
+        try:
+            planner.submit(None, frame(at=8.65), **CONTEXT)
+            wait_for(lambda: planner._geometry is not None)
+            clock[0] = 10.
+            planner.set_motion(stopped(9.99))
+            planner.submit(goal(), frame(at=9.95), **CONTEXT)
+            assert swept.wait(2.)
+            # This newer wall is 2 m ahead. It crosses the long route but
+            # clears the footprint swept by the first 30 cm of travel.
+            planner.submit_near_map(frame(at=10., wall=True), epoch=SCOPE)
+            wait_for(lambda: planner._local_candidate is not None)
+            resume.set()
+            wait_for(lambda: any(phase == 'direct_route_deferred' for phase, _ in log))
+            assert log.index(('published', 'global_first_leg')) < log.index(
+                ('direct_route_deferred', 'first_leg_published_first'))
+            assert not any(reason == 'follow_station' for phase, reason in log if phase == 'published')
+            assert planner.error is None
+        finally:
+            resume.set()
+            allow_fusion.set()
             planner.close()

@@ -29,9 +29,9 @@ from .unified_continuation import (
     continuation_deadline, near_braking_contact, wheels_support_direction, PERSON_CONTACT_S, STATIC_CONTACT_S,
 )
 from .unified_execution import GlobalRoute, ROUTE_CLEARANCE_M, route_remainder, segment_join, segment_reached, tracking_body
-from .unified_local import (braking_sweeps, check_current_leg, clear_outside_sweeps, pending_route_contact,
-                            raw_supports_rolling_sweeps, recheck_join_braking, review_committed_view,
-                            review_remaining_contacts, route_sweeps,
+from .unified_local import (braking_sweeps, check_current_leg, clear_braking_window, clear_outside_sweeps,
+                            joins_checked_suffix, pending_route_contact, raw_supports_rolling_sweeps,
+                            recheck_join_braking, review_committed_view, review_remaining_contacts, route_sweeps,
                             SweptCellProof, sweep_world_bounds)
 
 
@@ -1239,8 +1239,9 @@ class UnifiedRoutePlanner:
         for attempt in range(MAX_PUBLICATION_PASSES):
             # Only the global publisher checks this mailbox. A full-route
             # retry can yield to a usable first edge between sweep passes.
-            # A refused edge leaves this answer available for its own checks.
-            if offer_first_leg is not None and offer_first_leg():
+            # Give a direct arc on fresh raw depth its first pass without
+            # interruption. A rejected first edge leaves the full answer available.
+            if offer_first_leg is not None and (rolling_raw is None or attempt > 0) and offer_first_leg():
                 with self._cv:
                     yield 'first_leg_published_first', None, None
                 return
@@ -1318,6 +1319,12 @@ class UnifiedRoutePlanner:
             bounds = sweep_world_bounds(sweeps, path.clearance_m)
             proof = SweptCellProof(sweeps, path.clearance_m) if attempt and sweeps else None
             reviewed_windows = {(id(view), until) for view, until in views}
+            brake_window = None
+            if (reason is None and candidate is None and rolling_raw is not None and len(path.segments) == 1
+                    and measured is not None and motion is not None and motion.acknowledged_motion is not None
+                    and motion.braking_rpm_s > 0. and not _same_motion(motion, self._motion)
+                    and (contact is None or contact.expires_at <= now)):
+                brake_window = clear_braking_window(motion, now, path.clearance_m, measured, rolling_raw, views)
             with self._cv:
                 latest = self._input
                 if (self._stopped or self.error is not None or self._withdrawal or self._obstruction
@@ -1326,6 +1333,7 @@ class UnifiedRoutePlanner:
                     yield 'authority_changed', geometry, motion
                     return
                 same_views = self._near_map is near and self._raw_frame is raw
+                delta = ()
                 if not same_views and reason is None:
                     # Close the last-frame race even under a continuous camera stream.
                     # Inspect at most four small raster patches under the ingress
@@ -1340,6 +1348,15 @@ class UnifiedRoutePlanner:
                         and fresh.feedback_at >= motion.feedback_at):
                     same_motion = checked_leg_join(candidate.motion, fresh, candidate.start, candidate.segment,
                                                    path.clearance_m) is not None
+                if (not same_motion and brake_window is not None and same_views and self._geometry is geometry
+                        and self._near_contact is contact
+                        and joins_checked_suffix(path, motion, fresh, self.clock(), brake_window)
+                        and all(clear_outside_sweeps(view, brake_window, 16384) for view in delta)):
+                    # The rest stays on the very same swept arc. Both new
+                    # stopping sweeps fit the independently checked free box.
+                    same_motion = True
+                    self._trace_plan('direct_rolling_join_checked', data, geometry,
+                                     source_cap=rolling_raw.cap, review_pass=attempt + 1)
                 if (self._geometry is geometry and self._near_contact is contact
                         and same_views and same_motion
                         and (fresh is not None or latest.pose == pose)):
@@ -2051,7 +2068,7 @@ class UnifiedRoutePlanner:
                          source_cap=frame.cap, route_revision=self._revision)
         return True
 
-    def _offer_direct_from_raw(self, data, history, raw, fence):
+    def _offer_direct_from_raw(self, data, history, raw, fence, offer_first_leg=None):
         """Check the direct global route while the latest full raster is still being fused."""
         with self._cv:
             now = self.clock()
@@ -2095,8 +2112,9 @@ class UnifiedRoutePlanner:
         reason = {'follow': 'follow_station', 'search': 'search_heading', 'align': 'edge_alignment_heading'}[goal.mode]
         path = GlobalRoute(*data.scope, 0, history.revision, pose, legs, deadline, goal.mode, reason,
                            clearance_m=clearance)
-        with self._checked_publication(path, data, fence, None, rolling_raw=raw,
-                                       initial_contact=contact) as (blocked, reviewed, fresh):
+        with self._checked_publication(
+                path, data, fence, None, rolling_raw=raw, initial_contact=contact,
+                offer_first_leg=offer_first_leg) as (blocked, reviewed, fresh):
             latest, now = self._input, self.clock()
             if blocked:
                 self._trace_plan('direct_route_deferred', data, reviewed, source_cap=raw.cap, reason=blocked)
@@ -2457,7 +2475,7 @@ class UnifiedRoutePlanner:
                     self._trace_plan("waiting", data, current_map, reason="target_expired")
                     continue
                 raw, fence = self._raw_frame, self._fence
-            self._offer_direct_from_raw(data, current_map, raw, fence)
+            self._offer_direct_from_raw(data, current_map, raw, fence, offer_ready_first_leg)
             if self.clock() >= current_map.stamp + MAP_VALID_S:
                 self._trace_plan("waiting", data, current_map, reason="map_expired")
                 continue

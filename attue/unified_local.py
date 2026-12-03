@@ -4,13 +4,13 @@ import math
 import numpy as np
 
 from .planner import Segment
-from .spatial_frames import compose_planar, inverse_planar
+from .spatial_frames import apply_planar, compose_planar, inverse_planar
 from .swept_geometry import MEASURED_BODY, arc_hulls, braking_horizon, first_contact, sweep_steps
 from .unified_continuation import (
     NEAR_DEPTH_MAX_AGE_S, PERSON_CONTACT_S, NearContact, _actual_motion, _occupied, _retained_positives,
-    check_local_leg as check_current_leg, near_braking_contact,
+    check_local_leg as check_current_leg, checked_leg_join, near_braking_contact, wheels_support_direction,
 )
-from .unified_execution import route_remainder
+from .unified_execution import route_remainder, segment_join
 
 
 def _hit_on_sweeps(mask, frame, sweeps, clearance):
@@ -99,6 +99,54 @@ def sweep_world_bounds(sweeps, clearance):
                     xmin, ymin = min(xmin, x-pad), min(ymin, y-pad)
                     xmax, ymax = max(xmax, x+pad), max(ymax, y+pad)
     return xmin, ymin, xmax, ymax
+
+
+def _braking_bounds(motion, now, clearance):
+    brakes = braking_sweeps(motion, now) or ((motion.pose, Segment(0., 0.)),)
+    # The historical grid checks a rectangular tracking allowance on all
+    # sides, including its corners, with a 2 mm sweep subdivision tolerance.
+    return sweep_world_bounds(brakes, math.sqrt(2.) * (clearance + .002))
+
+
+def clear_braking_window(motion, now, clearance, geometry, raw, views):
+    """Certify a small box for changing wheel samples outside the publication lock."""
+    x0, y0, x1, y1 = _braking_bounds(motion, now, clearance)
+    pad = raw.resolution
+    bounds = x0-pad, y0-pad, x1+pad, y1+pad
+    x0, y0, x1, y1 = bounds
+    # Retain the full rolling raster's coverage requirement, including its
+    # boundary on a turned camera. History only vetoes measured obstacles.
+    inverse = inverse_planar(raw.pose)
+    rows, cols = raw.cells.shape
+    for x in (x0, x1):
+        for y in (y0, y1):
+            rx, ry = apply_planar(inverse, (x, y))
+            if not (raw.origin[0]+1.e-8 < rx < raw.origin[0]+cols*pad-1.e-8
+                    and raw.origin[1]+1.e-8 < ry < raw.origin[1]+rows*pad-1.e-8):
+                return None
+    if not geometry.grid.box_clear((x0+x1)*.5-geometry.origin[0], (y0+y1)*.5-geometry.origin[1],
+                                   0., (x1-x0)*.5, (y1-y0)*.5):
+        return None
+    if not clear_outside_sweeps(raw, bounds, 16384):
+        return None
+    if all(frame is raw or clear_outside_sweeps(frame, bounds, 16384) for frame, _ in views):
+        return bounds
+    return None
+
+
+def joins_checked_suffix(path, before, after, now, bounds):
+    if (after is None or after.acknowledged_motion is None or not 0. <= now-after.feedback_at <= .15
+            or not wheels_support_direction(after, path.segments[0])):
+        return False
+    arc = path.segments[0]
+    join = checked_leg_join(before, after, path.start, arc, path.clearance_m)
+    if join is None:
+        return False
+    _, previous = segment_join(path.start, arc, before.pose)
+    if join[1] > 1. - previous:
+        return False
+    x0, y0, x1, y1 = _braking_bounds(after, now, path.clearance_m)
+    return bounds[0] <= x0 and bounds[1] <= y0 and x1 <= bounds[2] and y1 <= bounds[3]
 
 
 class SweptCellProof:

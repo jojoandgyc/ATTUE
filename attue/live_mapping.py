@@ -286,7 +286,8 @@ def _current_layers(depth,geom,mount,boxes,*,collect_edges=False):
     likely=np.zeros(z.shape,bool)
     for box,_,window in windows:
         likely[window] |= person_candidates(depth,geom,(box,),u[window],v[window],z[window])
-    suspect = person_contour_edges(z, likely, windows) if collect_edges and windows else None
+    suspect = (person_contour_edges(z, likely, windows, (geom.fx/stride, geom.fy/stride))
+               if collect_edges and windows else None)
     if suspect is not None:
         height = local[..., 2]
         suspect &= (height > floor_top) & (height <= pc._BODY_TOP_M)

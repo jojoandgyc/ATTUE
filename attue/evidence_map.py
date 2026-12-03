@@ -148,7 +148,38 @@ def person_candidates(depth, geom, boxes, u, v, z):
     return likely
 
 
-def person_contour_edges(z, person, windows):
+def _clipped_surface(depth, body, rim, first, second, focal_px):
+    surface = depth[rim]
+    tolerance = PEER_DELTA_MM * .001
+    observed = (surface >= pc._MIN_DEPTH_MM*.001) & (surface <= pc._MAX_DEPTH_MM*.001)
+    anchors = observed & body[first] & body[second]
+    for sample in (depth[first], depth[second]):
+        anchors &= ((sample >= pc._MIN_DEPTH_MM*.001) & (sample <= pc._MAX_DEPTH_MM*.001)
+                    & (np.abs(sample-surface) <= tolerance))
+    supported = anchors.copy()
+    if focal_px is not None and anchors.any():
+        # A small hole in either inward row can interrupt the mask while
+        # the outermost row still measures an unbroken sleeve. Only extend
+        # from actual two-row anchors within the person's inward silhouette.
+        # Bound the projection by 6 cm and by 10 sampled pixels near the lens.
+        inward = body[:5] if rim == 0 else body[-5:]
+        silhouette = inward.any(axis=0)
+        columns = np.arange(len(surface))
+        for order in (slice(None), slice(None, None, -1)):
+            line = surface[order]
+            continuous = observed[order] & silhouette[order]
+            last_anchor = np.maximum.accumulate(np.where(anchors[order], columns, -1))
+            splits = np.r_[True, ~continuous[:-1] | ~continuous[1:]
+                           | (np.abs(np.diff(line)) > tolerance)]
+            start = np.maximum.accumulate(np.where(splits, columns, 0))
+            separation = columns-last_anchor
+            supported[order] |= (continuous & (last_anchor >= start) & (separation <= 10)
+                                 & (separation*line <= .06*focal_px)
+                                 & (np.abs(line-line[np.maximum(last_anchor, 0)]) <= tolerance))
+    return supported & ~body[rim]
+
+
+def person_contour_edges(z, person, windows, sampled_focal_px=(None, None)):
     """Measured returns at an ambiguous silhouette or its image-clipped edge."""
     if not person.any():
         return None
@@ -158,20 +189,13 @@ def person_contour_edges(z, person, windows):
     kernel = np.ones((2*radius+1, 2*radius+1), np.uint8)
     suspect = np.zeros(z.shape, bool)
     # At the sensor boundary the far side of a silhouette is outside the image.
-    # Only quarantine the outermost sample when two measured person samples
-    # continue the same surface inwards. A distinct depth keeps its own evidence.
-    for depth, body, edge in ((z, person, suspect), (z.T, person.T, suspect.T)):
+    # Use the measured surface inward and along the rim.
+    for depth, body, edge, focal_px in ((z, person, suspect, sampled_focal_px[0]),
+                                        (z.T, person.T, suspect.T, sampled_focal_px[1])):
         if depth.shape[0] < 3:
             continue
         for rim, first, second in ((0, 1, 2), (-1, -2, -3)):
-            surface = depth[rim]
-            valid = ((surface >= pc._MIN_DEPTH_MM*.001) & (surface <= pc._MAX_DEPTH_MM*.001))
-            for inward in (first, second):
-                sample = depth[inward]
-                valid &= (body[inward] & (sample >= pc._MIN_DEPTH_MM*.001)
-                          & (sample <= pc._MAX_DEPTH_MM*.001)
-                          & (np.abs(sample-surface) <= PEER_DELTA_MM*.001))
-            edge[rim] |= ~body[rim] & valid
+            edge[rim] |= _clipped_surface(depth, body, rim, first, second, focal_px)
     for _, _, (rows, cols) in windows:
         roi = np.s_[max(0, rows.start-radius):min(z.shape[0], rows.stop+radius),
                     max(0, cols.start-radius):min(z.shape[1], cols.stop+radius)]
@@ -180,6 +204,18 @@ def person_contour_edges(z, person, windows):
         body = person[roi] & valid
         if not body.any():
             continue
+        # Only an interior one-sample hole with matching measured person
+        # depths on all four sides is a candidate for short-lived history.
+        enclosed = (body[:-2, 1:-1] & body[2:, 1:-1] & body[1:-1, :-2] & body[1:-1, 2:]
+                    & valid[1:-1, 1:-1] & ~body[1:-1, 1:-1])
+        y, x = np.nonzero(enclosed)
+        y += 1
+        x += 1
+        centre = depth[y, x]
+        supported = np.ones(centre.shape, bool)
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            supported &= np.abs(depth[y+dy, x+dx]-centre) <= PEER_DELTA_MM*.001
+        suspect[roi][y[supported], x[supported]] = True
         # Do not flag the back wall seen past a shoulder. Require a nearby person
         # surface at comparable range AND actual farther returns at the discontinuity.
         body_near = cv2.erode(np.where(body, depth, np.inf), kernel)

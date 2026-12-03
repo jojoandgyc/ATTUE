@@ -80,3 +80,42 @@ class PersonEdgeRasterTests(unittest.TestCase):
             with self.subTest(k=k):
                 edge = person_contour_edges(np.rot90(depth, k), np.rot90(person, k), windows)
                 np.testing.assert_array_equal(edge, np.rot90(expected, k))
+
+    def test_mask_pinhole_with_depth_is_surrounded_but_distinct_pin_is_static(self):
+        depth = np.zeros((12, 12))
+        person = np.zeros(depth.shape, bool)
+        person[3:9, 3:9] = True
+        depth[person] = 1.6
+        person[4, 4] = person[7, 7] = False
+        depth[4, 4] = 1.59  # measured between four same-surface sleeve samples
+        depth[7, 7] = 1.52  # a small independent object at another range
+        windows = [(None, None, (slice(0, 12), slice(0, 12)))]
+        mask = person_contour_edges(depth, person, windows)
+        expected = np.zeros(depth.shape, bool)
+        expected[4, 4] = True
+        np.testing.assert_array_equal(mask, expected)
+        depth[4, 3] = 0.
+        self.assertIsNone(person_contour_edges(depth, person, windows))
+
+    def test_clipped_depth_run_requires_measured_continuity_and_stays_near_body(self):
+        depth = np.zeros((16, 24))
+        body = np.zeros(depth.shape, bool)
+        # The mask has a genuine two-row anchor at column 5. Row 3 supplies
+        # silhouette support where the sensor returned holes in rows 1 and 2.
+        depth[0, 2:18] = 1.
+        body[1:3, 5] = True
+        body[3, 4:18] = True
+        depth[body] = 1.
+        windows = [(None, None, (slice(0, 16), slice(0, 24)))]
+
+        def edge():
+            return person_contour_edges(depth, body, windows, (100., 100.))[0]
+
+        self.assertTrue(edge()[11])     # six centimetres from the reference
+        self.assertFalse(edge()[12])    # same surface, beyond the metric bound
+        self.assertFalse(edge()[3])     # thin adjacent object outside silhouette
+        for divider in (0., np.nan, 1.09):
+            with self.subTest(divider=divider):
+                depth[0, 7] = divider
+                self.assertTrue(edge()[6])
+                self.assertFalse(edge()[7:12].any())
