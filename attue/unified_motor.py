@@ -26,6 +26,13 @@ class _StopReceipt:
 
 
 @dataclass(frozen=True)
+class _TransitionRead:
+    previous_sample: float
+    start_by: float
+    ack_by: float
+
+
+@dataclass(frozen=True)
 class _WheelSnapshot:
     stamp: float
     scope: tuple | None
@@ -52,6 +59,7 @@ class UnifiedExecutor(Executor):
         self.delayed_feedback_rejection = None
         self._startup_write_window = None
         self._bounded_start_until = None
+        self._transition_read = None
         backend = getattr(self.motor, "backend", None)
         if hasattr(backend, "speed_pair_deadline"):
             backend.speed_pair_deadline = lambda: self._bounded_start_until
@@ -167,10 +175,17 @@ class UnifiedExecutor(Executor):
         session, epoch, reason = self.state.motion_scope(now)
         if reason:
             return reason
+        retry = self._transition_read
+        if retry is not None and (now >= retry.ack_by or (now >= retry.start_by
+                and (not self.history or self.history[-1][0] <= retry.previous_sample))):
+            return "transition_braking_budget"
         command = self._last_command
         if command and (session,epoch) != (command.session_id,command.epoch):
             return "owner_or_camera_changed"
         route = self.state.routes.latest()
+        if (self._transition_read is not None and command is not None
+                and not command.permits_write(route, now)):
+            return "route_withdrawn"
         if command and route and not route.segments and route.revision >= command.revision:
             # Distance arrival can finish the current validated pair and brake
             # on the normal clock. Measured restrictions still interrupt now.
@@ -262,6 +277,7 @@ class UnifiedExecutor(Executor):
         return None
 
     def _clear(self, reason):
+        self._transition_read = None
         if reason == "wheel_history_gap":
             self.follower.pause_for_feedback(self._acknowledged_route, self._last_command, self.clock())
         else:
@@ -384,6 +400,20 @@ class UnifiedExecutor(Executor):
         if (getattr(self, "_speed_checks", None) is not None and self._first_reservation_at is None
                 and self.pending_execution is not None):
             self._first_reservation_at = (self.sequence, now)
+        if self._transition_read is not None:
+            cmd = self._pending_command
+            read_s = self._transition_read_budget(now)
+            peak = max(abs(cmd.left_rpm), abs(cmd.right_rpm), *map(abs, self.history[-1][1:3]))
+            route_until = min(cmd.valid_until, self._execution_deadline(self.follower.route))
+            complete_by = min(self._transition_read.ack_by, self.wheel_feedback_deadline()-read_s,
+                              route_until-BRAKE_REACTION_S-peak/self.follower.braking)
+            pair_s = max(self.feedback_slot_guard_s, self.last_speed_pair_duration_s or CONTROL_PERIOD_S)
+            if self.history[-1][0] <= self._transition_read.previous_sample or now + pair_s >= complete_by:
+                exc = self.cancel_error("execution_braking_budget")
+                exc.before_first_speed = exc.transition_expiring = True
+                raise exc
+            self._bound_transition_write(complete_by)
+            return
         window = self._startup_write_window
         if window is not None:
             sampled_at, pair_s, until = window
@@ -406,18 +436,23 @@ class UnifiedExecutor(Executor):
             until = command.valid_until
             if self._execution_deadline:
                 until = min(until, self._execution_deadline(self.follower.route))
-            peak = max(abs(command.left_rpm), abs(command.right_rpm))
+            measured = self.history[-1][1:3] if self.history else (math.inf,)
+            peak = max(abs(command.left_rpm), abs(command.right_rpm), *map(abs, measured))
             if done+BRAKE_REACTION_S+peak/self.follower.braking >= until:
                 exc = self.cancel_error("braking_for_expiry")
                 exc.before_first_speed = exc.transition_expiring = True
                 raise exc
             if (self.last_speed_pair_duration_s and now+self.feedback_slot_guard_s >= self.feedback_slot_at
                     and self._recent_reads and self.history and self._recent_reads[-1][0] == self.history[-1][0]
-                    and not self.feedback_refresh_needed(now)):
+                    and (not self.feedback_refresh_needed(now) or self._timed_transition_link())):
                 # Only exchange the imminent status read and a decreasing pair
                 # if both fit the original feedback lease, including a slow read.
-                read_budget = max((span for stamp, span in self._recent_reads if now-stamp <= .4), default=math.inf)
-                if done+read_budget < self.wheel_feedback_deadline():
+                read_budget = self._transition_read_budget(now)
+                complete_by = min(self.wheel_feedback_deadline()-read_budget,
+                                  until-BRAKE_REACTION_S-peak/self.follower.braking)
+                if done < complete_by:
+                    if self._timed_transition_link():
+                        self._bound_transition_write(complete_by)
                     return
         super()._reserve_feedback_for_pair(now)
 
@@ -440,8 +475,69 @@ class UnifiedExecutor(Executor):
                 and max(map(abs, pair)) < max(map(abs, self.last_pair))
                 and all(a*b >= 0 and abs(a) <= abs(b) for a, b in zip(pair, self.last_pair)))
 
+    def _timed_transition_link(self):
+        backend = getattr(self.motor, "backend", None)
+        return (getattr(getattr(backend, "_rtu_guard", None), "supports_speed_deadline", False)
+                and hasattr(backend, "speed_pair_deadline"))
+
+    def _bound_transition_write(self, until):
+        if self._bounded_start_until is not None:
+            until = min(until, self._bounded_start_until)
+        self._bounded_start_until = until
+
+    def _transition_read_budget(self, now):
+        return max((duration for stamp, duration in self._recent_reads if now-stamp <= RECENT_PAIR_HOLD_S),
+                   default=math.inf)
+
+    def _transition_read_slot(self, active):
+        """Reserve one real feedback read while the last ACK still fits its checked leg."""
+        now = self.clock()
+        previous, command = self._last_command, self._pending_command
+        if (not self._timed_transition_link() or self._transition_read is not None
+                or self._acknowledged_route is not active or not previous or self._acknowledged_leg is None
+                or (previous.left_rpm, previous.right_rpm) != self.last_pair
+                or not self._recent_reads or not self.history or not self.history[-1][3]):
+            return None
+        stamp, left, right, _ = self.history[-1]
+        if self._recent_reads[-1][0] != stamp or not 0. <= now-stamp < .15:
+            return None
+        read_s = self._transition_read_budget(now)
+        pair_s = max(self.feedback_slot_guard_s, self.last_speed_pair_duration_s or CONTROL_PERIOD_S)
+        peak = max(abs(left), abs(right), *map(abs, self.last_pair))
+        expires = min(previous.valid_until, command.valid_until, self._execution_deadline(active))
+        # One status read, host dispatch and one pair. Later reads cannot renew the
+        # upper bound for the same retained wheel command.
+        brake_at = expires-BRAKE_REACTION_S-peak/self.follower.braking
+        until = min(brake_at, now + read_s + CONTROL_PERIOD_S + pair_s)
+        # The driver may read each wheel separately. Check residual room even if
+        # both native status transactions consume their timeout before control returns.
+        status_timeout = self.motor.backend._rtu_guard.timeout
+        checked_until = min(brake_at, max(until, now + 2*status_timeout + CONTROL_PERIOD_S))
+        if now + 2*status_timeout > checked_until or now+read_s >= stamp+.15:
+            return None
+        knot = self.state.world.pose_at(stamp)
+        if knot is None or self.state.world.epoch != active.epoch:
+            return None
+        if not all(self.follower._residual_fits(self._acknowledged_leg.path, Pose(*knot), wheels,
+                       active.clearance_m, stamp, feedback_horizon=checked_until-stamp)
+                   for wheels in ((left, right), self.last_pair)):
+            return None
+        latest = self.state.routes.latest()
+        scope = self.state.motion_scope(self.clock())
+        latest_brake_at = self._execution_deadline(active)-BRAKE_REACTION_S-peak/self.follower.braking
+        checked = self.clock()
+        if (checked + 2*status_timeout > checked_until or checked + read_s >= stamp+.15
+                or max(checked+read_s, self.speed_pair_not_before)+pair_s >= until
+                or self.stop.is_set() or scope != (active.session_id, active.epoch, None)
+                or self.state.world.epoch != active.epoch or not previous.permits_write(latest, checked)
+                or not command.permits_write(latest, checked) or not latest.segments
+                or checked_until > latest_brake_at):
+            return None
+        start_by = min(checked_until-2*status_timeout, stamp+.15-read_s, until-pair_s-read_s)
+        return _TransitionRead(stamp, start_by, until)
+
     def _write_transition(self, pair, now, ticket, active, options):
-        """Use the normal guarded SPEED slot, or release the old pair with STOP."""
+        """Write the reduced pair, retry after one covered read, or brake at the boundary."""
         try:
             if not options["deferred"]:
                 self._write_pair(pair, "wheel_transition", now, ticket, active, **options)
@@ -458,6 +554,16 @@ class UnifiedExecutor(Executor):
             elif getattr(exc, "feedback_refresh_required", False):
                 cause = "feedback_refresh_before_pair"
             else:
+                raise
+        if (cause != "braking_for_expiry" and options["reserve_feedback"] and self._execution_deadline
+                and (retry := self._transition_read_slot(active)) is not None):
+            self._transition_read = retry
+            self.log.emit("attue_transition_read_first", t=self.clock(), revision=active.revision,
+                          retained_pair=self.last_pair, requested_pair=pair, read_start_by=retry.start_by, retry_by=retry.ack_by, cause=cause)
+            try:
+                self._defer_for_feedback(self.clock(), None)
+            except self.cancel_error as exc:
+                exc.transition_retry = True
                 raise
         self.log.emit("attue_transition_stop", t=self.clock(), revision=active.revision,
                       retained_pair=self.last_pair, requested_pair=pair, cause=cause)
@@ -535,7 +641,7 @@ class UnifiedExecutor(Executor):
             raise self.cancel_error("new_action_revoked_pair")
         if pair_start:
             self._reserve_feedback_for_pair(now)
-        elif self._startup_write_window:
+        elif self._startup_write_window or self._bounded_start_until is not None:
             # The companion gets the remainder of the original write window.
             # Never charge the estimated duration of a whole new pair here.
             peak = max(abs(command.left_rpm), abs(command.right_rpm), *map(abs, self.history[-1][1:3]))
@@ -558,6 +664,7 @@ class UnifiedExecutor(Executor):
             raise RuntimeError("normal control invoked during motor recovery")
         prior = self._last_command
         if prior and self.last_pair != (prior.left_rpm, prior.right_rpm):
+            self._transition_read = None
             # The wire owner can acknowledge STOP outside tick after a
             # cancelled write. Resume the ramp from that hardware baseline.
             self.follower.sync_acknowledged_pair(self.last_pair)
@@ -567,6 +674,11 @@ class UnifiedExecutor(Executor):
             hazard = ("requested" if self.stop.is_set() else hazard) or force_hold_reason
         else:
             hazard = force_hold_reason or ("requested" if self.stop.is_set() else hazard)
+        if self._transition_read is not None and not hazard:
+            if now >= self._transition_read.ack_by:
+                hazard = "transition_braking_budget"
+            else:
+                self._bound_transition_write(self._transition_read.ack_by)
         feedback = self.history[-1] if self.history else None
         measured = feedback[1:3] if feedback and feedback[3] and 0. <= now-feedback[0] <= .15 else None
         if hazard:
@@ -664,7 +776,7 @@ class UnifiedExecutor(Executor):
             options = dict(plan=plan, deferred=deferred, reserve_feedback=reserve_feedback,
                            settled_stop=settled_stop,
                            force_hold_reason=force_hold_reason, previous_hazard=previous,
-                           refresh_replacement=replacement)
+                           refresh_replacement=replacement or self._transition_read is not None)
             if not hazard and self._reducing_for_join(command):
                 delivered = self._write_transition(pair, now, ticket, active, options)
                 if delivered != pair:
@@ -673,6 +785,8 @@ class UnifiedExecutor(Executor):
                     pair = delivered
             else:
                 self._write_pair(pair, reason, now, ticket, active, **options)
+            if self.last_write > write_before:
+                self._transition_read = None
             if owner is not None and self.last_write > write_before and self.last_pair == (0, 0):
                 self._stop_receipt = _StopReceipt(owner, stopped.since if stopped else self.last_write,
                                                   self.last_write)
@@ -682,7 +796,7 @@ class UnifiedExecutor(Executor):
                 self._last_command = command if any(pair) else None
                 self._acknowledged_route = active if any(pair) else None
                 if any(pair):
-                    if self._startup_write_window:
+                    if self._startup_write_window or self._bounded_start_until is not None:
                         self.feedback_slot_at = min(self.feedback_slot_at, self.last_write)
                     self._acknowledged_leg = self.follower.execution_leg(command.segment_index)
                     recovered_path = self.follower.feedback_path is active

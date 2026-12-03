@@ -19,6 +19,7 @@ import numpy as np
 from .exploration_route import _frontier_goals
 from .history_map import HistoryMap
 from .evidence_map import indices
+from .live_control import CONTROL_PERIOD_S
 from .person_edge_history import PersonEdgeHistory
 from .planner import Grid, Pose, Segment, body_box, swept_clear
 from .spatial_frames import apply_planar, inverse_planar
@@ -38,7 +39,7 @@ TAU = 2. * math.pi
 NO_PERSON = (1.e9, 1.e9)
 MAP_VALID_S = 1.5
 HISTORY_FUSION_INTERVAL_S = .20
-MIN_MOVING_ROUTE_LEASE_S = BRAKE_REACTION_S + .05
+MIN_MOVING_ROUTE_LEASE_S = BRAKE_REACTION_S + CONTROL_PERIOD_S
 DETOUR_BUDGET_S = .12
 MAX_PUBLICATION_PASSES = 4
 _NO_MOTION_CHECK = object()
@@ -415,6 +416,16 @@ def _approach_before_side_turn(geometry, pose, goal, ideal_prefix, alternate, xy
     return (lead, *tail) if _path_clear(geometry, join, tail) else alternate
 
 
+def _heading_route(goal, pose, geometry):
+    legs = _near_goal_legs(goal, pose)
+    prefix, clear = _clear_prefix(geometry, pose, legs)
+    if goal.mode == 'align':
+        reason = 'blocked' if not clear else 'heading' if legs else 'reached'
+        return prefix, f'edge_alignment_{reason}', None
+    reason = 'sweep_blocked' if not clear else 'heading' if legs else 'heading_reached'
+    return prefix, f'search_{reason}', None
+
+
 def _solve(goal, pose, geometry, visited, *, publish_prefix=None, interrupted=None,
            local_candidate=None):
     geometry = geometry.for_pose(pose)
@@ -427,14 +438,7 @@ def _solve(goal, pose, geometry, visited, *, publish_prefix=None, interrupted=No
             return (), 'no_reachable_route', None
         return prefix, 'follow_station' if clear else 'measured_route_limit', None
     if goal.mode in ('search', 'align'):
-        turn = _wrapped(goal.heading-pose.yaw)
-        legs = (Segment(0.,turn),) if abs(turn)>.045 else ()
-        prefix, clear = _clear_prefix(geometry, pose, legs)
-        if goal.mode == 'align':
-            reason = 'blocked' if not clear else 'heading' if legs else 'reached'
-            return prefix, f'edge_alignment_{reason}', None
-        reason = 'sweep_blocked' if not clear else 'heading' if legs else 'heading_reached'
-        return prefix, f'search_{reason}', None
+        return _heading_route(goal, pose, geometry)
     candidates = []
     if goal.mode == 'explore':
         local_pose = geometry.local(pose)
@@ -736,9 +740,12 @@ def _overlaps_follow_arc(route, goal, remaining, motion, candidate):
 
 
 def _keeps_rolling_prefix(current, remaining, until, path, goal, motion, now):
-    """A late full solve should not force braking earlier on the same curve."""
-    if (current.reason != 'global_first_leg' or current.revision == current.restriction_revision
+    """Keep usable travel on a compatible follow arc when a later offer would brake now."""
+    if (current.mode != 'follow' or current.reason not in ('global_first_leg', 'follow_station')
+            or current.revision == current.restriction_revision or path.mode != 'follow'
             or path.reason != 'follow_station' or path.valid_until >= until or not remaining.distance
+            or (path.speed_limit_rpm is not None and
+                (current.speed_limit_rpm is None or path.speed_limit_rpm < current.speed_limit_rpm))
             or motion is None or motion.acknowledged_motion is None or motion.braking_rpm_s <= 0.
             or not _supports_remaining_route(current, goal, motion.pose)):
         return False
@@ -746,7 +753,11 @@ def _keeps_rolling_prefix(current, remaining, until, path, goal, motion, now):
     # Lease-limited wheel speed is deceleration times the time left after reaction.
     duration = path.valid_until - now
     brake_time = BRAKE_REACTION_S + peak / motion.braking_rpm_s
-    if not 0. < duration < brake_time <= until-now:
+    if not 0. < duration < brake_time or until - now <= BRAKE_REACTION_S:
+        return False
+    # Both routes may already need to slow down. Dropping another control
+    # period of usable braking time still makes a difference at the wheels.
+    if until - path.valid_until < CONTROL_PERIOD_S:
         return False
     full = route_remainder(path, motion.pose)
     if (not full or not full[1] or not wheels_support_direction(motion, remaining)
@@ -2040,6 +2051,84 @@ class UnifiedRoutePlanner:
                          source_cap=frame.cap, route_revision=self._revision)
         return True
 
+    def _offer_direct_from_raw(self, data, history, raw, fence):
+        """Check the direct global route while the latest full raster is still being fused."""
+        with self._cv:
+            now = self.clock()
+            goal = data.goal
+            if (raw is None or not 0. <= now - raw.stamp < MAP_VALID_S or goal is None
+                    or not history.observed or raw.stamp <= history.stamp
+                    or goal.mode not in ('follow', 'search', 'align')
+                    or goal.evidence_kind == 'provisional_range'):
+                return
+            wheels = self._publication_motion(data, now)
+            if wheels is None or wheels.acknowledged_motion is None or wheels.braking_rpm_s <= 0.:
+                return
+            _, reserve = continuation_deadline(raw, wheels, goal)
+            deadline = min(raw.stamp + MAP_VALID_S, goal.valid_until)
+            if (deadline - now <= reserve
+                    or history.stamp + MAP_VALID_S - now > reserve + self._delivery_horizon):
+                return
+            current, contact = self._latest, self._near_contact
+            pose = wheels.pose
+            if current and current.segments and _supports_remaining_route(current, goal, pose):
+                remaining = route_remainder(current, pose)
+                if remaining and remaining[1]:
+                    active_until = self.execution_deadline(current)
+                    budget = wheels.execution_budget if wheels.route is current else None
+                    # An early renewal request may be due solely to the clock.
+                    # Only spent travel can justify replacing A with a shorter lease.
+                    if active_until >= deadline and (budget is None or
+                            budget.seconds_to_brake > self._delivery_horizon + budget.serial_handoff_s):
+                        return
+                    if (active_until <= now and wheels.peak_rpm == 0.
+                            and current.revision > self._completed_revision):
+                        # The existing stopped-route recheck can recover this same
+                        # remainder from the raw raster, with its paired STOP proof.
+                        return
+        # A single direct arc or pivot is a complete coarse path to the current
+        # objective. Multi-leg approaches and detours stay with the full solver.
+        legs = _near_goal_legs(goal, pose)
+        if len(legs) != 1:
+            return
+        clearance = history.for_pose(pose).clearance
+        reason = {'follow': 'follow_station', 'search': 'search_heading', 'align': 'edge_alignment_heading'}[goal.mode]
+        path = GlobalRoute(*data.scope, 0, history.revision, pose, legs, deadline, goal.mode, reason,
+                           clearance_m=clearance)
+        with self._checked_publication(path, data, fence, None, rolling_raw=raw,
+                                       initial_contact=contact) as (blocked, reviewed, fresh):
+            latest, now = self._input, self.clock()
+            if blocked:
+                self._trace_plan('direct_route_deferred', data, reviewed, source_cap=raw.cap, reason=blocked)
+                return
+            if (fresh is None or fresh.acknowledged_motion is None or fresh.braking_rpm_s <= 0.
+                    or self._latest is not current or latest.goal is None
+                    or not _same_destination(goal, latest.goal, pose)):
+                return
+            desired = _near_goal_legs(latest.goal, pose)
+            if len(desired) != 1 or not _serves_first_edge(legs[0], desired[0], clearance):
+                return
+            _, reserve = continuation_deadline(raw, fresh, latest.goal)
+            deadline = min(deadline, latest.goal.valid_until)
+            if deadline - now <= reserve:
+                self._trace_plan('direct_route_deferred', latest, reviewed, source_cap=raw.cap,
+                                 reason='insufficient_braking_time')
+                return
+            if (current and current.segments and self.execution_deadline(current) > deadline
+                    and _supports_remaining_route(current, latest.goal, fresh.pose)):
+                old_rest, offered_rest = route_remainder(current, fresh.pose), route_remainder(path, fresh.pose)
+                if (old_rest and old_rest[1] and offered_rest and offered_rest[1]
+                        and _serves_first_edge(offered_rest[1][0], old_rest[1][0],
+                                               min(current.clearance_m, clearance))):
+                    return
+            # Keep any explicit speed limit on the currently offered route.
+            speed_limit = current.speed_limit_rpm if current is not None else None
+            if self._publish(latest, legs, pose, reason, deadline, self._map_revision,
+                             clearance=clearance, environment_until=raw.stamp + MAP_VALID_S,
+                             speed_limit=speed_limit, checked_motion=fresh):
+                self._trace_plan('direct_route_from_raw', latest, reviewed, source_cap=raw.cap,
+                                 route_revision=self._revision, available_ms=(deadline-now)*1000.)
+
     def _map_loop(self):
         visited, episode, authority = [], None, None
         done = -1
@@ -2225,6 +2314,16 @@ class UnifiedRoutePlanner:
                 same_goal = (job.data.generation == data.generation and job.data.scope==data.scope
                              and job.fence==fence)
                 same_goal = same_goal and _same_destination(job.data.goal, goal, data.pose)
+                if (same_goal and reason in ('search_heading', 'edge_alignment_heading')
+                        and goal.mode in ('search', 'align') and job.data.pose != data.pose
+                        and now < min(goal.valid_until, geometry.stamp + MAP_VALID_S)
+                        and not self._joinable(job.data.pose, legs, data.pose, job.geometry.clearance)):
+                    # Residual rotation can carry the axle outside a previously
+                    # checked pivot. Keep the world heading and sweep a new pivot
+                    # around the measured axle, including new views at publication.
+                    job = replace(job, data=data, geometry=geometry.for_pose(data.pose))
+                    legs, reason, destination = _heading_route(goal, data.pose, job.geometry)
+                    answer = _Answer(job, legs, reason, destination)
                 extends_first = False
                 if current and current.source_stamp > job.data.goal.evidence_at:
                     if same_goal and current.reason == 'global_first_leg' and legs:
@@ -2308,10 +2407,11 @@ class UnifiedRoutePlanner:
                                     new_input = True
                             else:
                                 details = {}
-                                if skip == "kept_current_route" and legs and self.trace is not None:
+                                if skip in ("kept_current_route", "kept_rolling_prefix") and legs and self.trace is not None:
                                     # Serialize already checked geometry; do not re-run a sweep for logging.
                                     rest = old_rest[1][0]
-                                    details = dict(retained_revision=old.revision, retained_first=(rest.distance, rest.angle),
+                                    details = dict(retained_revision=old.revision, retained_reason=old.reason,
+                                                   retained_first=(rest.distance, rest.angle),
                                                    retained_until=self.execution_deadline(old),
                                                    candidate_start=(job.data.pose.x, job.data.pose.y, job.data.pose.yaw),
                                                    candidate_first=(legs[0].distance, legs[0].angle),
@@ -2346,16 +2446,23 @@ class UnifiedRoutePlanner:
                         or latest.scope[1] != self._physical_epoch or self._stopped
                         or self._withdrawal is not None or self._obstruction is not None):
                     continue
-                if not (new_input or new_map or latest.serial != data.serial or current_map is not geometry):
+                queue_solve = new_input or new_map or latest.serial != data.serial or current_map is not geometry
+                if not (queue_solve or review_requested):
                     continue
                 now = self.clock()
                 pose = self._measured_pose(latest)
                 data = latest if pose == latest.pose else replace(latest, pose=pose)
                 goal = data.goal
-                if now >= min(goal.valid_until, current_map.stamp+MAP_VALID_S):
-                    reason = "target_expired" if now >= goal.valid_until else "map_expired"
-                    self._trace_plan("waiting", data, current_map, reason=reason)
+                if now >= goal.valid_until:
+                    self._trace_plan("waiting", data, current_map, reason="target_expired")
                     continue
+                raw, fence = self._raw_frame, self._fence
+            self._offer_direct_from_raw(data, current_map, raw, fence)
+            if self.clock() >= current_map.stamp + MAP_VALID_S:
+                self._trace_plan("waiting", data, current_map, reason="map_expired")
+                continue
+            if not queue_solve:
+                continue
             job_geometry = current_map.for_pose(data.pose)
             with self._cv:
                 if (self._input is latest and self._geometry is current_map and self._physical_epoch == data.scope[1]

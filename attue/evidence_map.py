@@ -11,6 +11,7 @@ import numpy as np
 
 from . import perception as pc
 from .history_map import HistoryMap
+from .map_depth_filter import PEER_DELTA_MM
 from .navigation_shadow import BODY
 from .source_free import SourceFree
 
@@ -148,7 +149,7 @@ def person_candidates(depth, geom, boxes, u, v, z):
 
 
 def person_contour_edges(z, person, windows):
-    """Unassigned fore-surface samples adjoining a measured human contour and a depth edge."""
+    """Measured returns at an ambiguous silhouette or its image-clipped edge."""
     if not person.any():
         return None
     # Distances below are measured on the sampled depth lattice (~320 samples wide).
@@ -156,6 +157,21 @@ def person_contour_edges(z, person, windows):
     radius = 3
     kernel = np.ones((2*radius+1, 2*radius+1), np.uint8)
     suspect = np.zeros(z.shape, bool)
+    # At the sensor boundary the far side of a silhouette is outside the image.
+    # Only quarantine the outermost sample when two measured person samples
+    # continue the same surface inwards. A distinct depth keeps its own evidence.
+    for depth, body, edge in ((z, person, suspect), (z.T, person.T, suspect.T)):
+        if depth.shape[0] < 3:
+            continue
+        for rim, first, second in ((0, 1, 2), (-1, -2, -3)):
+            surface = depth[rim]
+            valid = ((surface >= pc._MIN_DEPTH_MM*.001) & (surface <= pc._MAX_DEPTH_MM*.001))
+            for inward in (first, second):
+                sample = depth[inward]
+                valid &= (body[inward] & (sample >= pc._MIN_DEPTH_MM*.001)
+                          & (sample <= pc._MAX_DEPTH_MM*.001)
+                          & (np.abs(sample-surface) <= PEER_DELTA_MM*.001))
+            edge[rim] |= ~body[rim] & valid
     for _, _, (rows, cols) in windows:
         roi = np.s_[max(0, rows.start-radius):min(z.shape[0], rows.stop+radius),
                     max(0, cols.start-radius):min(z.shape[1], cols.stop+radius)]

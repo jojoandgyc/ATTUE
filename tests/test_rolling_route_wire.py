@@ -1,13 +1,15 @@
 """Follow a checked overlap through the planner and the paired wheel writer."""
 from dataclasses import replace
+import threading
+from unittest.mock import patch
 
 import pytest
 
 from attue.planner import Segment
 from attue.unified_continuation import check_local_leg, continuation_deadline
-from attue.unified_routes import _LocalCandidate, _MapHistory, _near_goal_legs
+from attue.unified_routes import _LocalCandidate, _MapHistory, _near_goal_legs, _solve
 from test_feedback_path_resume import ResumeBench
-from test_unified_routes import SCOPE, START, frame
+from test_unified_routes import SCOPE, START, frame, wait_for
 
 
 @pytest.mark.parametrize("case", [
@@ -89,3 +91,68 @@ def test_long_route_early_exchange_requires_overlap_and_later_execution_deadline
                   replace(candidate, segment=Segment(.30, .25)),
                   replace(candidate, deadline=current.valid_until)):
         assert not planner._needs_first_leg(current, planner._input, motion, other, bench.now)
+
+
+def test_full_route_with_184ms_left_does_not_stop_a_rolling_pair():
+    """CAP1568 timing on a clear straight corridor, through the planner and paired writer."""
+    bench = ResumeBench()
+    planner = bench.planner
+    solving, deliver = threading.Event(), threading.Event()
+    destination = replace(bench.goal, target_xy=(3.49, 0.), station_xy=(1.09, 0.))
+    planner.submit(destination, None, session_id='run', epoch=SCOPE, pose=START)
+
+    def delayed_solve(*args, **kwargs):
+        solving.set()
+        assert deliver.wait(4.)
+        return _solve(*args, **kwargs)
+
+    # The older full map can still produce an answer while the moving car
+    # has a longer-lived route supported by newer evidence.
+    with patch('attue.unified_routes._solve', delayed_solve):
+        planner.start()
+        try:
+            planner.submit_map(frame(at=8.934), epoch=SCOPE)
+            assert solving.wait(2.)
+            with planner._cv:
+                planner._publish(planner._input, (Segment(.95, 0.),), START, 'follow_station',
+                                 10.735, planner._map_revision, environment_until=10.735)
+            active = planner.latest()
+            bench.tick(10.06, (12., 12.))
+            bench.tick(10.24, (16., 16.))
+            assert bench.executor._acknowledged_route is active
+            bench.now = 10.25
+            deliver.set()
+            wait_for(lambda: any(row.get('reason') == 'kept_rolling_prefix' for _, row in bench.events))
+            assert planner.latest() is active
+            before = len(bench.requests)
+            # The later control beat is inside the discarded offer's braking window.
+            bench.tick(10.31, (16., 16.))
+            bench.tick(10.415, (16., 16.))
+            assert bench.requests[before:]
+            assert all(not r.stop and min(r.left_rpm, r.right_rpm) > 0 for r in bench.requests[before:])
+            assert min(bench.last_command()[wheel] for wheel in ('left_rpm', 'right_rpm')) > 0
+        finally:
+            deliver.set()
+            planner.close()
+
+
+def test_direct_offer_with_older_depth_does_not_shorten_a_moving_corridor():
+    bench = ResumeBench()
+    planner = bench.planner
+    planner._geometry = _MapHistory(.1).update(frame(at=8.8), SCOPE, 1)
+    planner._map_revision = 1
+    planner._delivery_horizon = .9
+    assert planner.submit_map(frame(at=9.4), epoch=SCOPE)
+    with planner._cv:
+        planner._publish(planner._input, (Segment(.85, 0.),), START, 'follow_station',
+                         11., 1, environment_until=11.)
+    active = planner.latest()
+    bench.tick(10.24, (8., 8.))
+    bench.now = 10.25
+    budget = planner._motion.execution_budget
+    assert planner._motion.route is active and budget.seconds_to_brake > 1.
+    assert planner._renewal_due(budget, planner.execution_deadline(active), bench.now)
+    with patch.object(planner, '_checked_publication', wraps=planner._checked_publication) as check:
+        planner._offer_direct_from_raw(planner._input, planner._geometry, planner._raw_frame, planner._fence)
+    check.assert_not_called()
+    assert planner.latest() is active

@@ -63,3 +63,20 @@ class PersonEdgeRasterTests(unittest.TestCase):
         self.assertIsNone(person_contour_edges(depth, person, windows))
         depth[6, 8] = 3.
         self.assertTrue(person_contour_edges(depth, person, windows)[5, 6])
+
+    def test_clipped_contour_needs_two_inward_person_depths_on_same_surface(self):
+        depth = np.zeros((12, 12))
+        person = np.zeros(depth.shape, bool)
+        depth[0:3, 3:7] = 1.
+        person[1:3, 3:7] = True
+        depth[0, 3] = .992  # observed end of a clipped person surface
+        depth[0, 4] = .91   # independent thin object in front
+        person[2, 5] = False
+        depth[2, 6] = 0.
+        expected = np.zeros(depth.shape, bool)
+        expected[0, 3] = True
+        windows = [(None, None, (slice(0, 12), slice(0, 12)))]
+        for k in range(4):
+            with self.subTest(k=k):
+                edge = person_contour_edges(np.rot90(depth, k), np.rot90(person, k), windows)
+                np.testing.assert_array_equal(edge, np.rot90(expected, k))

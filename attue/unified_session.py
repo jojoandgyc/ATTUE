@@ -122,7 +122,8 @@ class UnifiedNavigation:
         # per-frame diagnostic burden on a healthy run.
         if (not self._motion_route_published or t-self._last_route_at >= .8
                 or phase in ("discarded", "ignored", "continuation", "continuation_waiting",
-                             "local_evidence", "near_check_timing", "first_leg_published")
+                             "local_evidence", "near_check_timing", "first_leg_published",
+                             "direct_route_from_raw")
                 or (phase == "global_remainder_review" and fields.get("published"))
                 or event == "attue_route_map" and fields.get("age_ms", 0) >= 500):
             self.log.emit(event, phase=phase, t=t, **fields)

@@ -362,8 +362,15 @@ def clocked_loop(executor, sensors, stop, errors, log, *, duration=0., clock=tim
                     read_hold = None
                     log.emit("attue_priority_hold", reason=reason, t=clock(),
                              feedback_read_rejected="scope_or_route_changed" if veto else "window_elapsed")
-            feedback_started=clock()
             request,deferred_feedback=deferred_feedback,None
+            if request is not None and request[5] and not priority_stopped:
+                reason = urgent(clock())
+                if reason:
+                    executor.tick(force_hold_reason=reason)
+                    priority_stopped = True
+                    ran_control = clock()+1e-9 >= due
+                    log.emit("attue_priority_hold", reason=reason, t=clock(), transition_retry=True)
+            feedback_started=clock()
             try:
                 executor.feedback()
             except WheelFeedbackRejected as exc:
@@ -441,11 +448,15 @@ def clocked_loop(executor, sensors, stop, errors, log, *, duration=0., clock=tim
             # one control slot, only where the measured read cost still fits
             # before the original 150 ms wheel deadline.
             restart_pending = request is not None and request[4]
+            transition_pending = request is not None and request[5]
+            if transition_pending:
+                # Recompute on the returned feedback; observe the actual wire pacing boundary.
+                due = max(completed, executor.speed_pair_not_before)
             if restart_pending:
                 # This read was requested by a deferred SPEED. Re-evaluate the
                 # current route on its result, including when the sample was early.
                 due = min(due, completed)
-            needs_slot=request is not None and (request[3] is not None or restart_pending)
+            needs_slot=request is not None and (request[3] is not None or restart_pending or transition_pending)
             pair_budget=getattr(executor,"feedback_slot_guard_s",FEEDBACK_SLOT_GUARD_S)
             moving_with_short_slot=(getattr(executor,"last_pair",None) and any(executor.last_pair)
                                     and feedback_due-completed<=pair_budget)
@@ -458,12 +469,12 @@ def clocked_loop(executor, sensors, stop, errors, log, *, duration=0., clock=tim
                 log.emit('attue_feedback_clock_recovered',consecutive_rejected=rejected_feedback,t=clock())
                 rejected_feedback=0
             if request is not None:
-                sequence,requested_at,previous_sample,slot_at,_=request
+                sequence,requested_at,previous_sample,slot_at,_,_=request
                 log.emit('attue_pair_feedback_refresh',sequence=sequence,requested_at=requested_at,
                          started_at=feedback_started,completed_at=completed,previous_sampled_at=previous_sample,
                          request_to_read_ms=(feedback_started-requested_at)*1000,
                          read_elapsed_ms=read_elapsed*1000,priority_stopped=priority_stopped,
-                         reserved_slot_at=slot_at,next_read_at=feedback_due)
+                         reserved_slot_at=slot_at,next_read_at=feedback_due,transition_retry=transition_pending)
             if link is not None:
                 if link.observe():
                     link=None
@@ -517,13 +528,14 @@ def clocked_loop(executor, sensors, stop, errors, log, *, duration=0., clock=tim
                     due=feedback_due
                 if early:
                     early_start_read_used=True
-                deferred_feedback=(executor.sequence,requested_at,getattr(exc,'feedback_at',None),slot_at,restart_waiting)
+                deferred_feedback=(executor.sequence,requested_at,getattr(exc,'feedback_at',None),slot_at,
+                                   restart_waiting,getattr(exc,'transition_retry',False))
                 log.emit("attue_pair_deferred",reason=str(exc),partial=False,
                     feedback_at=getattr(exc,"feedback_at",None),
                     feedback_age_s=getattr(exc,"feedback_age_s",None),
                     reserved_slot_at=slot_at,stationary_start_waiting=stationary_start,
                     restart_after_stop_waiting=restart_waiting,
-                    start_read_pulled_forward=early,
+                    start_read_pulled_forward=early,transition_retry=getattr(exc,'transition_retry',False),
                     wire_reserve_ms=getattr(executor,"feedback_slot_guard_s",FEEDBACK_SLOT_GUARD_S)*1000.,
                     sequence=executor.sequence,t=clock())
                 continue
