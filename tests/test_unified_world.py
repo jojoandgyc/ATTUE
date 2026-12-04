@@ -50,6 +50,36 @@ def test_turning_after_capture_does_not_move_observed_person():
     assert w.goal(.3,owner=OWNER).valid_until == g.valid_until
 
 
+@pytest.mark.parametrize('speed', [0., .8, -.5])
+def test_moving_course_is_measured_in_world_not_from_vehicle_range_rate(speed):
+    w = UnifiedWorld(WheelModel(), moving_follow=True)
+    w.set_generation(1)
+    w.update_wheels(tuple(wheel(i*.1, .45, .45) for i in range(10)))
+    for cap, t in enumerate((.1,.25,.4),1):
+        assert w.observe(subject(t, (2.4+(speed-.45)*t, 0.), cap=cap))
+    result = w.goal(.42, owner=OWNER)
+    assert result.target_xy == pytest.approx((2.4+.4*speed, 0.))
+    if speed > 0:
+        assert result.course_velocity == pytest.approx((speed, 0.))
+        assert result.station_xy[0] - result.measured_station_xy[0] == pytest.approx(.76)
+        assert result.follow_distance_m == 1.4
+    else:
+        assert result.course_velocity is None and result.measured_station_xy is None
+    assert w.goal(.86, owner=OWNER).course_velocity is None
+
+
+def test_course_does_not_cross_owner_or_continue_through_unreliable_acceleration():
+    w = UnifiedWorld(WheelModel(), moving_follow=True)
+    w.set_generation(1)
+    w.update_wheels(tuple(wheel(i*.1) for i in range(10)))
+    for cap, (stamp, x) in enumerate(((.1,2.5), (.25,2.62), (.4,2.74), (.55,2.62)),1):
+        assert w.observe(subject(stamp, (x,0.), cap=cap))
+    assert w.goal(.55, owner=OWNER).course_velocity is None
+    owner = (1,2,4)
+    assert w.observe(subject(.6, (3.1,0.), cap=5, owner=owner))
+    assert w.goal(.6, owner=owner).course_velocity is None
+
+
 def test_station_is_camera_follow_distance_at_final_heading():
     w = UnifiedWorld(WheelModel(),follow_distance=1.4,camera_xy=(1.,.2))
     w.set_generation(1)

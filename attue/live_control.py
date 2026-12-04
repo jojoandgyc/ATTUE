@@ -193,8 +193,10 @@ class Executor:
 
     def feedback(self):
         started=self.clock()
+        cpu_started = time.thread_time_ns()
         row = self.motor.feedback()
         now = self.clock()
+        read_cpu_ms = (time.thread_time_ns()-cpu_started)/1.e6
         stamp,left,right = (float(row[k]) for k in ("timestamp","left_rpm","right_rpm"))
         if (not all(map(math.isfinite,(left,right)))
                 or max(abs(left),abs(right))>self.cfg.max_rpm+max(10.,self.cfg.max_rpm*.1)):
@@ -229,10 +231,25 @@ class Executor:
             else:
                 continue
             read_started = transaction["started"]
-            status_reads.append(dict(side=side, sequence=transaction["seq"], started_at=read_started,
-                completed_at=read_started+transaction["elapsed_ms"]/1000.))
+            elapsed_ms = transaction["elapsed_ms"]
+            timing = dict(side=side, register=register, sequence=transaction["seq"], started_at=read_started,
+                          completed_at=read_started+elapsed_ms/1000., elapsed_ms=elapsed_ms)
+            for key in ("tx_started_at", "tx_completed_at", "wire_completed_at", "first_rx_ms", "rx_length", "read_calls",
+                        "quiet_wait_ms", "lock_wait_ms", "deadline_at", "deadline_source", "feedback_hold_deadline",
+                        "timeout_budget_ms"):
+                if key in transaction:
+                    timing[key] = transaction[key]
+            # Keep normal frame logs small. Slow successful reads show how host
+            # time accumulated before the hard errors captured in terminal.json.
+            if elapsed_ms >= 40. and transaction.get("read_trace"):
+                timing["read_trace"] = [dict(chunk) for chunk in transaction["read_trace"]]
+                timing["read_trace_dropped"] = transaction.get("read_trace_dropped", 0)
+                if transaction.get("timeout_restore") is not None:
+                    timing["timeout_restore"] = dict(transaction["timeout_restore"])
+            status_reads.append(timing)
         self.log.emit("attue_feedback",sampled_at=stamp,left_rpm=left,right_rpm=right,
             read_started_at=started,read_completed_at=now,read_elapsed_ms=(now-started)*1000.,
+            read_thread_cpu_ms=read_cpu_ms, sample_age_at_read_end_ms=(now-stamp)*1000.,
             status_reads=status_reads,published_to_navigation=not self._motor_recovery_hold,
             **phase_current_fields(row))
         self.last_feedback_read = (stamp, self.clock()-started)

@@ -2,6 +2,8 @@
 
 开发板已提供独立的[低速实车测试入口和日志说明](FIELD_TEST.md)。在原 App 之外运行，使用当前 Gemini 335。
 
+排查走停、反向搜转、地图残留或串口退出时，可参照[开发修复经验与回放方法](DEBUGGING.md)定位第一处异常，并选择对应的验收用例。
+
 ATTUE 是为现有 Gemini 335、RK3588 和双轮差速小车建立的独立工程。首版从实车存档读取带时间戳的传感器数据、已绑定目标的检测结果及轮速反馈。板端项目目录为 `/home/topeet/Desktop/ATTUE`。
 
 ### 从仓库恢复
@@ -10,9 +12,32 @@ ATTUE 是为现有 Gemini 335、RK3588 和双轮差速小车建立的独立工�
 
 实车入口另外依赖板上的 FollowingCar 相机、电机和模型运行环境。此次基线使用的运行环境为 `/home/topeet/Desktop/rk_car_runtime_module_before_v5_20261124_140149`，基于 `f4e201c1435bebb2d61f36c8218b9bdfb53e3a5f`，含设备本地改动和 Gemini 安装标定。新检出目录使用 `ATTUE_LEGACY_ROOT` 指向已配置的兼容运行环境，运行 `./run-attue --check` 检查配置。原板通过本地 `.legacy-runtime` 链接选择该环境。
 
+V1.0 的电机补丁用于升级已配置的 V0.1 FollowingCar 板端环境，前提是已有该版的双轮限时写入和停车恢复模块。上面的提交号标识上游基础版本。从 ATTUE 项目根目录运行以下命令可补齐 RTU 分段读取诊断、完整迟到回包与短状态帧恢复，以及调用端对恢复的启用。已安装的步骤会自动跳过。
+
+```sh
+(
+set -eu
+export ATTUE_LEGACY_ROOT="${ATTUE_LEGACY_ROOT:-$PWD/.legacy-runtime}"
+rtu_patch() { git -C "$ATTUE_LEGACY_ROOT" apply "$@"; }
+installed() { rtu_patch --reverse --check "$PWD/scripts/$1" 2>/dev/null; }
+install_missing() {
+    if ! installed "$1"; then
+        rtu_patch "$PWD/scripts/$1"
+    fi
+}
+install_missing rtu-status-timing.patch
+if ! installed rtu-status-fragment.patch; then
+    install_missing rtu-complete-late-status.patch
+    install_missing rtu-status-fragment.patch
+fi
+install_missing rtu-status-owner.patch
+./run-attue --check
+)
+```
+
 ### 当前板端入口
 
-`./run-attue --check` 检查配置。输出中的 `navigation_mode=unified` 和 `global_route_only=true` 表示选中了统一地图路线。现场测试命令为 `./run-attue --drive --duration 60`，由手势启停，运控以 20 Hz 运行。默认 `forward_cruise_rpm=100`。沿完整跟随路线向前直行或走缓弧时，若人物测距、前方通道和制动余程支持，双轮可逐步提速至 100 RPM，直行约为 1.36 米/秒。短段、倒车和搜索沿用单轮 24 RPM 的低速上限。可对照 `attue_write` 的双轮回执和 `attue_feedback` 的编码器实测判断实际速度。
+`./run-attue --check` 检查配置。输出中的 `navigation_mode=unified` 和 `global_route_only=true` 表示选中了统一地图路线。现场测试命令为 `./run-attue --drive --duration 60`，由手势启停，运控以 20 Hz 为目标周期运行。默认速度上限为 24 RPM。统一模式支持 `--forward-cruise-rpm 35`、`45`、`65` 三档试验。提速依据人物测距、实际障碍和可用制动余程。未知栅格允许通行，地图仍显示其观测状态。短段、倒车和搜索沿用普通轮速控制。可对照 `attue_write` 的双轮回执和 `attue_feedback` 的编码器实测判断实际速度。
 
 正常运行结束后，三维网页和配套 PLY 展示距车体地平面 **1.40 米及以下**的环境点。记录器在体素融合前按相机安装标定换算高度。粉色人物点单独从原始深度采样，可显示高于这条线的头部和手。每轮实际使用的环境限高记录在 `pointcloud/status.json` 的 `max_environment_height_m`。
 

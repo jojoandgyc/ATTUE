@@ -19,9 +19,10 @@ import numpy as np
 
 from . import perception as pc
 from . import raster_native
+from .static_depth_history import StaticDepthSamples, sparse_static_samples
 from .map_depth_filter import NEAR_MM, isolated_samples
 from .angular_check import integrate, proper_rotation
-from .evidence_map import (Hits, PERSON_WINDOW_MARGIN, change_frame, cleared_by_depth, indices,
+from .evidence_map import (Hits, OccupiedRaster, PERSON_WINDOW_MARGIN, change_frame, cleared_by_depth, indices,
                            person_candidates, person_contour_edges, voxel_keys)
 from .source_free import SourceFree
 from .navigation_shadow import BODY
@@ -85,6 +86,9 @@ class MappingInput:
     sensor_tf: object = None  # immutable static tree, captured with this camera generation
     imu_generation: int | None = None
     person_edge_evidence: object = None  # source-exposure 3-D returns deferred from static history
+    source_depth_valid: bool | None = None  # measured on the exact depth and current raster
+    occupied_raster: OccupiedRaster | None = None
+    static_depth_samples: StaticDepthSamples | None = None
 
 
 @dataclass(frozen=True)
@@ -304,7 +308,7 @@ def _defer_quantized_floor_cells(static, local, z, classified, camera_height, fl
     static[ambiguous & (static == 1)] = -1
 
 
-def _current_layers(depth,geom,mount,boxes,*,collect_edges=False):
+def _current_layers(depth,geom,mount,boxes,*,collect_edges=False,collect_background=True,on_static_samples=None):
     """Project registered depth once for all instantaneous and historical layers.
 
     The occupied/free tests and conservative shadow rule mirror perception.make_grid,
@@ -352,6 +356,9 @@ def _current_layers(depth,geom,mount,boxes,*,collect_edges=False):
         if boxes is not None:
             _defer_quantized_floor_cells(layers[1], local, z, classified, values[2],
                                         floor_top, below, floor_limit)
+        if on_static_samples is not None:
+            on_static_samples(sparse_static_samples(local,z,classified,layers[1],layers[2],
+                                                    ORIGIN,pc.RESOLUTION,floor_top,max(heights)))
         if suspect is None or not suspect.any():
             return layers, None
         grid, static, _, background = layers
@@ -388,7 +395,7 @@ def _current_layers(depth,geom,mount,boxes,*,collect_edges=False):
         limits = (pc.X_MIN,pc.Y_MIN,pc.RESOLUTION,mx,my,pc._MIN_DEPTH_MM*.001,pc._MAX_DEPTH_MM*.001,
                   floor_limit,-below,floor_top,pc._BODY_TOP_M)
         return finish(raster_native.raster(local,z,(u,v),native_bins,bounds,classified,witness,
-                                           cell_bins,cell_dist,limits))
+                                           cell_bins,cell_dist,limits,collect_background=collect_background))
     valid=(z>=pc._MIN_DEPTH_MM*.001)&(z<=pc._MAX_DEPTH_MM*.001)
     x,y,h=np.moveaxis(local,-1,0)
     cols=np.floor((x-pc.X_MIN)/pc.RESOLUTION).astype(np.int32)
@@ -430,17 +437,20 @@ def _current_layers(depth,geom,mount,boxes,*,collect_edges=False):
     if boxes is None:
         static[static==1]=-1
         return finish((grid,static,dynamic,np.empty((0,3))))
-    background=valid&impassable&(z<3.5)&~classified
-    for _,(left,top,right,bottom),window in windows:
-        wu,wv=u[window],v[window]
-        background[window] &= ~((wu>=left)&(wu<=right)&(wv>=top)&(wv<=bottom))
     if classified.any():
         dyn=ij[inside&classified]
         dynamic.ravel()[dyn]=grid.ravel()[dyn]==1
         static[dynamic]=-1
         # Other obstacle-height returns sharing that cell stay static.
         static.ravel()[ij[inside&impassable&~classified]]=1
-    return finish((grid,static,dynamic,local[background]))
+    points = np.empty((0, 3))
+    if collect_background:
+        background=valid&impassable&(z<3.5)&~classified
+        for _,(left,top,right,bottom),window in windows:
+            wu,wv=u[window],v[window]
+            background[window] &= ~((wu>=left)&(wu<=right)&(wv>=top)&(wv<=bottom))
+        points = local[background]
+    return finish((grid,static,dynamic,points))
 
 
 def prepare_current(packet,mount):
@@ -453,15 +463,23 @@ def prepare_current(packet,mount):
     return layers
 
 
-def prepare_current_with_edges(packet, mount):
+def prepare_current_with_edges(packet, mount, *, collect_background=True, on_static_samples=None):
     """Prepare current collision layers and bounded-region evidence for the unified history."""
     _validate_clock(packet)
     geom = pc.camera_geometry(packet.binding, packet.depth_mm.shape)
     layers, evidence = _current_layers(packet.depth_mm, geom, mount, _boxes(packet.person_boxes),
-                                      collect_edges=True)
+                                      collect_edges=True, collect_background=collect_background,
+                                      on_static_samples=on_static_samples)
     for array in layers:
         array.setflags(write=False)
     return layers, evidence
+
+
+def has_source_depth(grid, depth):
+    """A valid range can fall beyond the raster. An all-hole exposure cannot renew it."""
+    if grid.max() >= 0:
+        return True
+    return depth is not None and bool(np.any((depth >= pc._MIN_DEPTH_MM) & (depth <= pc._MAX_DEPTH_MM)))
 
 
 def prepare_history_candidates(packet,mount):

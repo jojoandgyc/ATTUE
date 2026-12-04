@@ -98,8 +98,8 @@ def test_new_exposure_wakes_the_publisher_after_the_old_hint_expired():
     assert not thread.is_alive()
 
 
-@pytest.mark.parametrize("endpoint_visible", [True, False])
-def test_long_hint_needs_measured_terminal_support_again_on_the_replacement_frame(endpoint_visible):
+@pytest.mark.parametrize("endpoint_cells", [0, -1])
+def test_long_hint_reuses_its_checked_edge_with_valid_replacement_depth(endpoint_cells):
     now = [10.]
     out = []
     p = UnifiedRoutePlanner(out.append, clock=lambda: now[0])
@@ -119,7 +119,10 @@ def test_long_hint_needs_measured_terminal_support_again_on_the_replacement_fram
     c = _LocalCandidate(p._input, first, start, leg, deadline, p._fence, wheels, history, .1, None)
     now[0] = 10.33
     p.set_motion(stopped(10.32))
-    fresh = replace(frame(at=10.29, fill=0 if endpoint_visible else -1), source_depth_valid=True)
+    fresh = replace(frame(at=10.29, fill=endpoint_cells), source_depth_valid=True)
     p.submit_near_map(fresh, epoch=SCOPE)
-    assert bool(p._offer_first_leg(c)) is endpoint_visible
-    assert bool(out) is endpoint_visible
+    assert p._offer_first_leg(c)
+    route, = out
+    assert route.segments == (leg,)
+    assert route.valid_until == min(g.valid_until, fresh.stamp+.75)
+    assert p._route_evidence[route.revision][0] == fresh.stamp+.75

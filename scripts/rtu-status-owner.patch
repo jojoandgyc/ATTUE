@@ -1,0 +1,11 @@
+--- a/continuous_follow/hardware.py
++++ b/continuous_follow/hardware.py
+@@ -672,7 +672,7 @@
+                 raise
+             transaction = guard.last_transaction or {}
+             sequence = transaction.get("seq")
+-            if not guard.can_recover_status_read_timeout(sequence):
++            if not guard.can_recover_status_read_timeout(sequence, allow_complete_late=window > 0):
+                 raise
+             attempts.append(now)
+             if window > 0:

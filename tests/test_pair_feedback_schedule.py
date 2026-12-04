@@ -18,11 +18,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from attue.live_board import clocked_loop
+from attue.live_board import LEGACY, clocked_loop
 from attue.live_control import Executor, Route
 from attue.live_planner import LocalPlan
 
-LEGACY = Path('/home/topeet/Desktop/rk_car_runtime_module')
 RUN = Path('/home/topeet/Desktop/ATTUE/runs/run_20261123_111804_11b61d84')
 sys.path.insert(0, str(LEGACY))
 from continuous_follow.hardware import BoardMotor

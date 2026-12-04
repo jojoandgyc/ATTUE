@@ -5,7 +5,8 @@ import math
 import threading
 import time
 
-from .live_mapping import (_validate_clock, ExposureClockError, prepare_current,
+from .evidence_map import OccupiedRaster
+from .live_mapping import (_validate_clock, ExposureClockError, has_source_depth, prepare_current,
                            prepare_current_with_edges, prepare_history_candidates)
 from .live_sensor import SensorBatch
 from .latest_raw import PreparedGrid
@@ -36,7 +37,8 @@ class LiveFrontend:
     def __init__(self, hub, mount, log, clock=time.monotonic, *, on_ready=None, wheel_model=None,
                  raw_fanout=False, on_visual=None, visual_trace=False, contact_trace=False,
                  prepare_write_snapshot=True, on_prepared_grid=None, wait_for_grid_slot=None,
-                 on_near_grid=None, newest_person_first=False, classify_person_edges=False):
+                 on_near_grid=None, newest_person_first=False, classify_person_edges=False,
+                 collect_background=True):
         if on_visual is not None and not callable(on_visual):
             raise TypeError("visual mailbox publisher must be callable or None")
         if on_near_grid is not None and (not callable(on_near_grid) or not raw_fanout):
@@ -52,6 +54,7 @@ class LiveFrontend:
         self.ready_people = OrderedDict()
         self.newest_person_first = newest_person_first
         self.classify_person_edges = classify_person_edges
+        self.collect_background = collect_background
         self.on_ready = on_ready
         self.wheel_model = wheel_model
         self.prepare_write_snapshot = prepare_write_snapshot
@@ -284,12 +287,19 @@ class LiveFrontend:
             timings.append((name,(time.thread_time()-cpu)*1000,
                                   (time.perf_counter()-wall)*1000))
             return value
+        static_samples = []
         if self.classify_person_edges:
-            layers, edges = phase("projection", lambda: prepare_current_with_edges(packet, self.mount))
+            layers, edges = phase("projection", lambda: prepare_current_with_edges(
+                packet, self.mount, collect_background=self.collect_background, on_static_samples=static_samples.append))
         else:
             layers = phase("projection", lambda: prepare_current(packet, self.mount))
             edges = None
-        packet = replace(packet, prepared_layers=layers, person_edge_evidence=edges, grid_started_s=started)
+        valid = has_source_depth(layers[0], packet.depth_mm) if self.on_near_grid is not None else None
+        occupied = (OccupiedRaster.from_layers(*layers[:3]) if valid and self._split_grid_delivery
+                    and all(not layer.flags.writeable for layer in layers[:3]) else None)
+        packet = replace(packet, prepared_layers=layers, person_edge_evidence=edges,
+                         static_depth_samples=static_samples[0] if static_samples else None,
+                         source_depth_valid=valid, occupied_raster=occupied, grid_started_s=started)
         control = None
         if self.prepare_write_snapshot:
             if self.mount.get('map_near_filter') is True:

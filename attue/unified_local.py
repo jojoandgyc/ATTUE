@@ -3,7 +3,6 @@ import math
 
 import numpy as np
 
-from . import raster_native
 from .planner import Pose, Segment
 from .spatial_frames import apply_planar, compose_planar, inverse_planar
 from .swept_geometry import MEASURED_BODY, arc_hulls, braking_horizon, first_contact, sweep_steps, sweep_world_bounds
@@ -11,7 +10,7 @@ from .unified_continuation import (
     NEAR_DEPTH_MAX_AGE_S, PERSON_CONTACT_S, NearContact, _actual_motion, _occupied, _retained_positives,
     check_local_leg as check_current_leg, checked_leg_join, near_braking_contact, wheels_support_direction,
 )
-from .unified_execution import route_remainder, segment_join, tracking_body
+from .unified_execution import route_remainder, segment_join
 
 
 def _hit_on_sweeps(mask, frame, sweeps, clearance):
@@ -61,63 +60,12 @@ def route_sweeps(rest, brakes):
     return sweeps
 
 
-def _measured_blind_floor(frame, local_sweeps, clearance, floor_frames, cancelled=None):
-    """Fill only observed portions of the one-metre front-camera blind zone."""
-    unknown = frame.observed_cells < 0
-    if not floor_frames:
-        return unknown
-    xmin, ymin, xmax, ymax = sweep_world_bounds(local_sweeps, clearance)
-    resolution = frame.resolution
-    # Include straddling cells in the candidate patch, but a historical free
-    # cell has to be wholly inside the near blind zone in this exposure.
-    ox, oy = frame.origin
-    r0, c0 = max(0, math.floor((ymin-oy)/resolution)-1), max(0, math.floor((xmin-ox)/resolution)-1)
-    c1 = min(math.floor((MEASURED_BODY.front+1.-ox)/resolution), math.ceil((xmax-ox)/resolution)+1)
-    r1 = math.ceil((ymax-oy)/resolution)+1
-    if c1 <= c0 or r1 <= r0:
-        return unknown
-    rows, cols = np.nonzero(unknown[r0:r1,c0:c1])
-    rows += r0
-    cols += c0
-    start_body = tracking_body(clearance)
-    x0, y0 = ox+cols*resolution, oy+rows*resolution
-    # The downstream sweeper excludes the same initial chassis. Do not
-    # reproject floor behind or under its footprint just to discard it.
-    needed = ((x0 < -start_body.rear-1.e-8) | (x0+resolution > start_body.front+1.e-8)
-              | (y0 < -.5*start_body.width-1.e-8) | (y0+resolution > .5*start_body.width+1.e-8))
-    rows, cols = rows[needed], cols[needed]
-    for old in reversed(floor_frames):
-        if not len(rows):
-            break
-        if cancelled is not None and cancelled():
-            return None
-        tx, ty, angle = compose_planar(inverse_planar(old.pose), frame.pose)
-        c, s = math.cos(angle), math.sin(angle)
-        x, y = ox+(cols+.5)*resolution, oy+(rows+.5)*resolution
-        u, v = (tx+c*x-s*y-old.origin[0])/resolution, (ty+s*x+c*y-old.origin[1])/resolution
-        codes = old.observed_cells
-        if old.static is not None or old.dynamic is not None:
-            codes = codes.copy()
-            if old.static is not None:
-                codes[old.static == 1] = 1
-            if old.dynamic is not None:
-                codes[np.asarray(old.dynamic, dtype=bool)] = 1
-        # All overlapping source cells must be measured free. A newer
-        # measured hit also prevents any older observation from filling it.
-        support = raster_native.conservative_floor(codes, u, v, angle)
-        free = support == 0
-        unknown[rows[free], cols[free]] = False
-        rows, cols = rows[support < 0], cols[support < 0]
-    return unknown
-
-
-def raw_supports_rolling_sweeps(frame, sweeps, clearance, *, require_measured_free=False, floor_frames=(),
-                               cancelled=None):
+def raw_supports_rolling_sweeps(frame, sweeps, clearance, *, cancelled=None):
     """Check the unfused full raster for a rolling edge already supported by history.
 
     The raster extent must contain the route and both wheel stopping envelopes.
-    Unknown cells add no obstacle evidence. A missing depth source cannot renew
-    the edge, even if a producer supplied synthetic free cells.
+    Unknown cells inside the raster are traversable. A missing depth source
+    cannot renew the edge, even if a producer supplied synthetic free cells.
     """
     if frame is None or not sweeps or not frame.has_depth_returns:
         return False
@@ -127,21 +75,14 @@ def raw_supports_rolling_sweeps(frame, sweeps, clearance, *, require_measured_fr
     def patch(r0, r1, c0, c1):
         return occupied[r0:r1, c0:c1]
 
+    if cancelled is not None and cancelled():
+        return False
     for start, leg in sweeps:
-        if cancelled is not None and cancelled():
-            return False
         local = compose_planar(inverse, (start.x, start.y, start.yaw))
         hit = first_contact(patch, occupied.shape, frame.origin, frame.resolution,
                             local, leg.distance, leg.angle, 1., clearance=clearance)
-        if hit is not None:
+        if hit is not None or (cancelled is not None and cancelled()):
             return False
-        if require_measured_free:
-            missing = _measured_blind_floor(frame, [(Pose(*local), leg)], clearance, floor_frames, cancelled)
-            if missing is None or first_contact(lambda r0,r1,c0,c1: missing[r0:r1,c0:c1], occupied.shape,
-                             frame.origin, frame.resolution, local, leg.distance, leg.angle, 1.,
-                             clearance=clearance, newly_swept=True,
-                             newly_swept_start_body=tracking_body(clearance)) is not None:
-                return False
     return True
 
 
@@ -288,12 +229,7 @@ def _clear_raster_box(frame, xmin, ymin, xmax, ymax, cell_budget, proof=None):
             return True
     if (r1-r0)*(c1-c0) > cell_budget:
         return False
-    region = (slice(r0, r1), slice(c0, c1))
-    occupied = frame.cells[region] == 1
-    if frame.static is not None:
-        occupied |= frame.static[region] == 1
-    if frame.dynamic is not None:
-        occupied |= np.asarray(frame.dynamic[region], dtype=bool)
+    occupied = _occupied(frame, (slice(r0, r1), slice(c0, c1)))
     if not occupied.any():
         return True
     if proof is None:
@@ -308,12 +244,16 @@ def _retained_occupancy(frame, now, ordinary_until):
         return ((frame.static == 1) if frame.static is not None
                 else np.zeros(frame.cells.shape, dtype=bool))
     occupied = _occupied(frame)
-    if frame.dynamic is not None and now >= frame.stamp + PERSON_CONTACT_S:
+    if now < frame.stamp + PERSON_CONTACT_S or (frame.dynamic is None and frame.person_edges is None):
+        return occupied
+    if not occupied.flags.writeable:
+        occupied = occupied.copy()
+    if frame.dynamic is not None:
         person_only = np.asarray(frame.dynamic, dtype=bool)
         if frame.static is not None:
             person_only = person_only & (frame.static != 1)
         occupied &= ~person_only
-    if frame.person_edges is not None and now >= frame.stamp + PERSON_CONTACT_S:
+    if frame.person_edges is not None:
         rows, cols = frame.person_edges.cells.T
         occupied[rows, cols] = False  # exclusively ambiguous in this exposure
     return occupied

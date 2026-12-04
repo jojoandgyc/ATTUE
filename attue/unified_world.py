@@ -8,7 +8,7 @@ scope. No image processing or device I/O here.
 """
 from bisect import bisect_right
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import threading
 from typing import NamedTuple
@@ -36,6 +36,12 @@ _EDGE_ALIGNMENT_AGE_S = .35
 _EDGE_ALIGNMENT_HORIZON_S = .55
 _EDGE_ALIGNMENT_TURN = math.radians(12.)
 _DEFAULT_CAMERA_XY = (1., 0.)
+FOLLOW_COURSE_MAX_AGE_S = .45
+_COURSE_HISTORY_S = .60
+_COURSE_MIN_SPAN_S = .25
+_COURSE_LOOKAHEAD_S = .95
+_COURSE_MAX_EXTENSION_M = .80
+_MIN_COURSE_RANGE_M = .60
 
 
 @dataclass(frozen=True)
@@ -54,6 +60,10 @@ class WorldGoal:
     cap: int
     evidence_kind: str = 'metric'
     camera_xy: tuple = _DEFAULT_CAMERA_XY
+    course_velocity: tuple | None = None
+    follow_distance_m: float | None = None
+    measured_station_xy: tuple | None = None
+    captured_range_m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -88,11 +98,13 @@ def _advance(pose, distance, angle):
 class UnifiedWorld:
     """One bounded pose timeline and one observed target, scoped to a camera generation."""
 
-    def __init__(self, wheel_model, follow_distance=1.4, camera_xy=_DEFAULT_CAMERA_XY, search_after_s=10.):
+    def __init__(self, wheel_model, follow_distance=1.4, camera_xy=_DEFAULT_CAMERA_XY, search_after_s=10.,
+                 *, moving_follow=False):
         self.model = wheel_model
         self.follow_distance = float(follow_distance)
         self.camera_xy = tuple(map(float, camera_xy))
         self.search_after_s = float(search_after_s)
+        self.moving_follow = moving_follow
         if (len(self.camera_xy) != 2 or
                 not all(map(math.isfinite, (*self.camera_xy, self.follow_distance, self.search_after_s))) or
                 min(self.follow_distance, self.search_after_s) <= 0):
@@ -125,6 +137,8 @@ class UnifiedWorld:
         self._visual_epoch = self._visual_alignment = None
         self._visual_stamp = -math.inf
         self._metric = self._sighting = self._loss = None
+        self._course_samples = deque(maxlen=16)
+        self._course_velocity = None
         self._metric_head = -math.inf
 
     @property
@@ -238,6 +252,8 @@ class UnifiedWorld:
         """Retire the old association; a duplicate old measurement cannot restore it."""
         with self._lock:
             self._metric = self._sighting = self._loss = None
+            self._course_samples.clear()
+            self._course_velocity = None
 
     def invalidate_motion(self, stamp=None):
         """Unobserved axle travel cannot be reconstructed across a driver fault."""
@@ -332,6 +348,8 @@ class UnifiedWorld:
                 pose = self.pose_at(person.exposure_s)
                 if pose is not None:
                     self._metric = person, apply_planar(pose, person.xy), pose, seen
+            if self._course_samples and self._course_samples[-1].exposure_s >= changed_since:
+                self._update_course_velocity()
 
     def _gyro_turn(self, start, end, *, absolute=False):
         # A gyro interval must have real samples at both ends. Missing,
@@ -621,6 +639,13 @@ class UnifiedWorld:
             if pose is None or not math.isfinite(seen):
                 return False
             xy = apply_planar(pose, person.xy)
+            if self.moving_follow:
+                if self._metric is None or self._metric[0].identity != person.identity or self._loss is not None:
+                    self._course_samples.clear()
+                self._course_samples.append(person)
+                while self._course_samples[0].exposure_s < person.exposure_s-_COURSE_HISTORY_S:
+                    self._course_samples.popleft()
+                self._update_course_velocity()
             self._metric = person, xy, pose, seen
             self._metric_head = person.exposure_s
             if self._sighting is None or self._sighting[0] != person.identity or self._sighting[2] <= seen:
@@ -628,6 +653,48 @@ class UnifiedWorld:
             if self._loss is None or seen > self._loss[1]:
                 self._loss = None
             return True
+
+    def _update_course_velocity(self):
+        self._course_velocity = None
+        samples = self._course_samples
+        if len(samples) < 3:
+            return
+        first, last = samples[0], samples[-1]
+        span = last.exposure_s-first.exposure_s
+        if span < _COURSE_MIN_SPAN_S or self.gap_pose_error(self.epoch, first.exposure_s, last.exposure_s):
+            return
+        midpoint = (first.exposure_s+last.exposure_s)*.5
+        middle = min(tuple(samples)[1:-1], key=lambda sample: abs(sample.exposure_s-midpoint))
+        if min(middle.exposure_s-first.exposure_s, last.exposure_s-middle.exposure_s) < .07:
+            return
+        points = []
+        for sample in (first, middle, last):
+            pose = self.pose_at(sample.exposure_s)
+            if pose is None:
+                return
+            points.append(apply_planar(pose, sample.xy))
+        v1 = tuple((b-a)/(middle.exposure_s-first.exposure_s) for a,b in zip(*points[:2]))
+        v2 = tuple((b-a)/(last.exposure_s-middle.exposure_s) for a,b in zip(*points[1:]))
+        if max(math.hypot(*v1), math.hypot(*v2)) <= 1.40 and math.dist(v1, v2) <= .45:
+            self._course_velocity = tuple((b-a)/span for a,b in zip(points[0], points[-1]))
+
+    def _moving_station(self, pose, xy, measured, heading, now, exposure):
+        velocity = self._course_velocity
+        if velocity is None or not 0. <= now-exposure < FOLLOW_COURSE_MAX_AGE_S:
+            return None
+        front, side = apply_planar(inverse_planar(pose), xy)
+        front -= self.camera_xy[0]
+        side -= self.camera_xy[1]
+        speed = velocity[0]*math.cos(heading)+velocity[1]*math.sin(heading)
+        lateral_speed = -velocity[0]*math.sin(heading)+velocity[1]*math.cos(heading)
+        if (front < max(_MIN_COURSE_RANGE_M, self.follow_distance-.15)
+                or abs(side) > .12*front or speed < .18 or abs(lateral_speed) > .20):
+            return None
+        extension = min(_COURSE_MAX_EXTENSION_M, speed*_COURSE_LOOKAHEAD_S,
+                        self.follow_distance-_MIN_COURSE_RANGE_M)
+        if extension <= 0.:
+            return None
+        return (measured[0]+extension*math.cos(heading), measured[1]+extension*math.sin(heading))
 
     def _trial_goal(self, now, pose, ray, seen, p):
         if (p is None or ray.chain_start is None or p.trial_bearing.identity != ray.identity
@@ -687,6 +754,42 @@ class UnifiedWorld:
         direction = -1 if bearing.error_ratio > 0 else 1
         turn = direction * math.remainder(at_capture[2] + direction*_EDGE_ALIGNMENT_TURN - pose[2], math.tau)
         return pose[2] + direction * min(_EDGE_ALIGNMENT_TURN, max(0., turn))
+
+    def compensate_trial_bearing(self, loss, mount):
+        """Check a discontinuous image bearing against measured motion between its two exposures."""
+        if loss is None or loss.turn_observations is None:
+            return loss
+        pair = loss.turn_observations
+        ray = pair.bearing
+        first, last = pair.previous_exposure, ray.exposure_s
+        with self._lock:
+            epoch, oldest, newest = self._wheel_coverage
+            if (epoch is None or epoch[0] != ray.camera_generation or not oldest <= first < last <= newest
+                    or self.recent_wheel_bridges(epoch, first, last)):
+                return loss
+            # Use the same relative odometry timeline for both exposures.
+            # Delayed global map corrections do not represent camera rotation.
+            before, after = self._wheel_pose(first), self._wheel_pose(last)
+        turn = math.remainder(after[2]-before[2], math.tau)
+        if abs(turn) < math.radians(5.):
+            return loss
+        previous, observed_ray = pair.axle_point_and_direction(mount)
+        expected = apply_planar(inverse_planar(after), apply_planar(before, previous[:2]))
+        cx, cy = self.camera_xy
+        ex, ey = expected[0]-cx, expected[1]-cy
+        ax, ay = observed_ray[:2]
+        if min(ex, ax) <= 0:
+            return loss
+        residual = math.remainder(math.atan2(ay, ax)-math.atan2(ey, ex), math.tau)
+        if abs(residual) > math.radians(7. if pair.current_depth is None else 8.) or abs(residual) >= abs(turn):
+            return loss
+        if pair.current_depth is not None:
+            actual_range = pair.current_depth * math.hypot(ax, ay)
+            if abs(math.hypot(ex, ey)-actual_range) > max(.20, .15*actual_range):
+                return loss
+        # A true box can now steer this exposure. It acquires no longitudinal
+        # authority, and a missed/withdrawn trial still retains its original search.
+        return replace(loss, search_bearing=ray, direction=ray.direction, trial_metric=None)
 
     def _remaining_approach(self, now, pose, loss, last_rgb):
         """Carry a moving approach to its measured station across a detector miss."""
@@ -750,7 +853,7 @@ class UnifiedWorld:
             if now < max(person.published_s, person.exposure_s, first_seen):
                 return alignment
             seen = self._sighting[2]
-            pending = loss is not None and loss.evidence_kind in ('candidate_pending', 'range_pending')
+            pending = loss is not None and loss.evidence_kind in ('candidate_pending', 'range_pending', 'size_only_bearing')
             if exact_bearing and owner is None:
                 return alignment
             fresh_owner_range = (pending and loss.evidence_kind == 'range_pending' and
@@ -767,8 +870,13 @@ class UnifiedWorld:
                 if owner != person.identity or now >= until:
                     return alignment
                 station, heading = self._station(pose,xy,visible=True)
-                return WorldGoal(self.epoch, owner, 'follow', pose, xy, station, heading, 0,
-                                 seen, person.exposure_s, until, person.cap, camera_xy=self.camera_xy)
+                moving_station = self._moving_station(pose, xy, station, heading, now, person.exposure_s)
+                return WorldGoal(self.epoch, owner, 'follow', pose, xy, moving_station or station, heading, 0,
+                                 seen, person.exposure_s, until, person.cap, camera_xy=self.camera_xy,
+                                 course_velocity=self._course_velocity if moving_station is not None else None,
+                                 follow_distance_m=self.follow_distance if moving_station is not None else None,
+                                 measured_station_xy=station if moving_station is not None else None,
+                                 captured_range_m=math.dist(person.xy, self.camera_xy))
             # At the image edge the RGB owner can stay visible after the last
             # range. LossSearch preserves the metric anchor and the newer true
             # RGB bearing separately. Count loss from the latter.
@@ -812,6 +920,10 @@ class UnifiedWorld:
                     and last_rgb <= ray.exposure_s <= ray.received_s <= now and ray.exposure_s <= loss.loss_s):
                 return None
             visible = pending and ray is not None and ray.cap == loss.loss_cap and ray.exposure_s == loss.loss_s
+            turn_only = loss.evidence_kind == 'size_only_bearing'
+            if turn_only and (
+                    not visible or foreign_trial or now >= ray.exposure_s + _EDGE_ALIGNMENT_HORIZON_S):
+                return None
             if not pending:
                 # Begin the monitored loss at the first genuine negative. A run
                 # of linked positive boxes before that negative was visible time.
@@ -837,8 +949,9 @@ class UnifiedWorld:
                 heading = self._visible_heading(pose, ray)
                 if heading is None:
                     return None
-                return WorldGoal(self.epoch, person.identity, 'search', pose, xy, pose[:2], heading,
-                                 loss.direction, last_rgb, loss.loss_s, loss.loss_s+_OBSERVATION_HORIZON,
+                horizon = _EDGE_ALIGNMENT_HORIZON_S if turn_only else _OBSERVATION_HORIZON
+                return WorldGoal(self.epoch, person.identity, 'align' if turn_only else 'search', pose, xy, pose[:2], heading,
+                                 loss.direction, last_rgb, loss.loss_s, loss.loss_s+horizon,
                                  loss.loss_cap, loss.evidence_kind, self.camera_xy)
             move_to_station = explore and not pending
             return WorldGoal(self.epoch, person.identity, 'explore' if move_to_station else 'search', pose, xy,

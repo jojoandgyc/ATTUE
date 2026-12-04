@@ -1,0 +1,163 @@
+--- a/car_control_modular/motor_rtu.py
++++ b/car_control_modular/motor_rtu.py
+@@ -79,6 +79,9 @@
+     A transport without write_timeout (the external POSIX fallback uses
+     tcdrain) cannot be forcibly interrupted; overruns are detected on return.
+     """
++
++    STATUS_FRAGMENT_PROTOCOL = "ordered_stop_fence_confirmed_stops_snapshot_v1"
++    recover_partial_status = False  # Opt in per owner, cooperative status reads only.
+
+     def __init__(self, transport, *, baudrate: int, timeout: float,
+                  logger=None, clock=None, sleep=None):
+@@ -758,13 +761,18 @@
+             empty = stage == "read" and row.get("rx_length") == 0
+             complete_late = (allow_complete_late and stage in ("read", "validate")
+                              and row.get("rx_length") == 25 and row.get("late_status_error_code") == 0)
++            prefix = bytes.fromhex(row.get("rx_hex", ""))
++            partial = (allow_complete_late and self.recover_partial_status and stage == "read"
++                       and row.get("expected_rx_length") == 25
++                       and 3 <= len(prefix) == row.get("rx_length") < 25
++                       and prefix[:3] == request[:1] + b"\x03\x14" and not any(prefix[9:11]))
+             return bool(
+                 self.rx_uncertain and failed_sequence is not None
+                 and row.get("seq") == first.get("seq") == failed_sequence
+                 and self._recovery_attempted_sequence != failed_sequence
+                 and row.get("error_type") == "TimeoutError"
+                 and not row.get("timeout_restore_error")
+-                and (empty or complete_late)
++                and (empty or complete_late or partial)
+                 and row.get("tx_written") == row.get("tx_length") == 8
+                 and _normal_status_request(request)
+                 and self._reset_owner is not None and self._write_timeout_owner is not None)
+@@ -935,7 +943,8 @@
+         started = self._clock()
+         failed = dict(self.last_transaction)
+         self._recovery_attempted_sequence = failed_sequence
+-        discarded = [failed["rx_hex"]] if failed["rx_length"] else []
++        partial = bytes.fromhex(failed["rx_hex"]) if 0 < failed["rx_length"] < 25 else b""
++        discarded = [failed["rx_hex"]] if failed["rx_length"] == 25 else []
+         report = dict(kind="status_read_pause", failed_sequence=failed_sequence,
+             failed_transaction=failed, started=started, deadline=started+float(budget_sec),
+             budget_sec=float(budget_sec), outcome="in_progress", phase="stop_right",
+@@ -944,7 +953,11 @@
+             response_order_assumption="single_master_ordered_rtu")
+         self.last_recovery = report
+         self._status_recovery = dict(report=report, request=bytes.fromhex(failed["tx_hex"]),
+-            expected_sequence=self._sequence, next_step_at=started, reset_pending=True)
++            expected_sequence=self._sequence, next_step_at=started, reset_pending=not partial,
++            partial=partial)
++        if partial:
++            report["status_fragment"] = dict(prefix_hex=partial.hex(), disposition="pending")
++            report["uncredited_stop_responses"] = []
+         return dict(report)
+
+     def step_status_read_recovery(self, *, budget_sec=.04, initial_stops=False):
+@@ -1050,6 +1063,35 @@
+                     self._remaining(deadline)
+                     while True:
+                         details["stage"] = "read"
++                        prefix = state["partial"]
++                        if prefix:
++                            # STOP immediately, retaining the original receive boundary.
++                            # The ordered wire can yield the old tail followed by its
++                            # STOP echo, or just the STOP echo if the tail was lost.
++                            # Never scan payload for a plausible packet start.
++                            if not phase.startswith("stop_"):
++                                raise RtuLinkUncertain("status fragment not isolated before fence")
++                            tail_length = 25-len(prefix)
++                            probe = min(tail_length, len(packet))
++                            self._read_to(response, probe, deadline, details)
++                            if response == packet[:probe]:
++                                if probe == tail_length:
++                                    possible_old = prefix+bytes(response)
++                                    if _crc(possible_old[:-2]) == int.from_bytes(possible_old[-2:], "little"):
++                                        raise RtuProtocolError("ambiguous tail and STOP echo")
++                                self._read_to(response, len(packet), deadline, details)
++                                self._validate(packet, bytes(response), 8)
++                                report["status_fragment"]["disposition"] = "stop_pattern_before_fence"
++                            else:
++                                self._read_to(response, tail_length, deadline, details)
++                                old = prefix+bytes(response)
++                                self._validate(state["request"], old, 25)
++                                if int.from_bytes(old[9:11], "big"):
++                                    raise RuntimeError("motor hardware fault in completed status fragment")
++                                discard_frame(old)
++                                report["status_fragment"]["disposition"] = "validated_tail_discarded"
++                                response.clear()
++                            state["partial"] = b""
+                         self._read_response(response, deadline, details)
+                         details["stage"] = "validate"
+                         frame = bytes(response)
+@@ -1068,6 +1110,10 @@
+                     # window. A scheduler can resume us with a complete reply
+                     # just after that step: validate, discard, and restart the
+                     # STOP/fence chain without crediting it as fresh evidence.
++                    if state["partial"] and response:
++                        # These bytes may be payload, even when they resemble an ACK.
++                        # Never feed an unisolated tail to the late-frame decoder.
++                        raise
+                     if type(exc) is TimeoutError and self._clock() < report["deadline"]:
+                         length = (5 if len(response) >= 2 and response[1] & 0x80 else
+                             5+response[2] if len(response) >= 3 and response[1] == 3 else
+@@ -1099,6 +1145,15 @@
+                     report["transactions"].append(dict(details))
+                     state["expected_sequence"] = self._sequence
+
++            # The old status payload can itself start with an exact FC06 STOP
++            # echo. Its remaining length is at most 22 bytes. The two initial
++            # STOP patterns and the distinct 11-byte fence total 27 bytes on
++            # the ordered wire. Only FC06 replies to new STOPs issued after
++            # that fence can witness both STOPs in a partial-status episode.
++            fragment_episode = "status_fragment" in report
++            stop_evidence = (report["uncredited_stop_responses"]
++                             if fragment_episode and not report["fence_completed"]
++                             else report["stop_acknowledged"])
+             if initial_stops:
+                 if report["transactions"]:
+                     raise RtuLinkUncertain("initial recovery STOPs already attempted")
+@@ -1108,30 +1163,35 @@
+                     try:
+                         end = min(step_deadline, self._clock()+float(budget_sec)/2)
+                         if transaction(phase, end) is not None:
+-                            report["stop_acknowledged"].append(side)
++                            stop_evidence.append(side)
+                         elif report["transactions"][-1]["stage"] == "step_deferred_before_write":
+                             deferred_stop = phase
+                     except Exception as exc:
+                         failures.append(exc)
+                 if failures:
+                     raise failures[0]
+-                report["phase"] = ("fence" if len(report["stop_acknowledged"]) == 2
++                report["phase"] = ("fence" if len(stop_evidence) == 2
+                                    else deferred_stop or "stop_right")
+-                if len(report["stop_acknowledged"]) < 2:
+-                    report["stop_acknowledged"] = []
++                if len(stop_evidence) < 2:
++                    stop_evidence.clear()
+             else:
+                 phase = report["phase"]
+                 frame = transaction(phase, step_deadline)
+                 if frame is None:
+                     report.update(phase="stop_right", stop_acknowledged=[], fence_completed=False)
++                    if fragment_episode:
++                        report["uncredited_stop_responses"].clear()
+                 elif phase.startswith("stop_"):
+                     side = phase[5:]
+-                    if side not in report["stop_acknowledged"]:
+-                        report["stop_acknowledged"].append(side)
+-                    report["phase"] = ("fence" if len(report["stop_acknowledged"]) == 2
+-                                       else "stop_left" if side == "right" else "stop_right")
++                    if side not in stop_evidence:
++                        stop_evidence.append(side)
++                    if len(stop_evidence) == 2:
++                        report["phase"] = "snapshot" if report["fence_completed"] else "fence"
++                    else:
++                        report["phase"] = "stop_left" if side == "right" else "stop_right"
+                 elif phase == "fence":
+-                    report.update(phase="snapshot", fence_completed=True)
++                    report.update(phase="stop_right" if fragment_episode else "snapshot",
++                                  fence_completed=True)
+                 else:
+                     words = [int.from_bytes(frame[i:i+2], "big") for i in range(3, 43, 2)]
+                     report["error_codes"] = dict(right=words[3], left=words[13])

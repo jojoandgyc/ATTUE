@@ -16,6 +16,39 @@ from .navigation_shadow import BODY
 from .source_free import SourceFree
 
 
+def occupied_cells(cells, static, dynamic, region=None):
+    """Combine measured positives without treating unknown or free as occupied."""
+    occupied = (np.asarray(cells) if region is None else cells[region]) == 1
+    if static is not None:
+        occupied |= (static if region is None else static[region]) == 1
+    if dynamic is not None:
+        occupied |= np.asarray(dynamic if region is None else dynamic[region], dtype=bool)
+    return occupied
+
+
+def occupied_bounds(mask):
+    x, y, w, h = cv2.boundingRect(mask.view(np.uint8))
+    return (x, y, x+w, y+h) if w and h else ()
+
+
+@dataclass(frozen=True, eq=False)
+class OccupiedRaster:
+    """The combined positives and their bounds for a prepared raster."""
+    layers: tuple
+    mask: np.ndarray
+    bounds: tuple
+
+    @classmethod
+    def from_layers(cls, cells, static, dynamic):
+        mask = occupied_cells(cells, static, dynamic)
+        mask.setflags(write=False)
+        return cls((cells, static, dynamic), mask, occupied_bounds(mask))
+
+    def matches(self, cells, static, dynamic):
+        current, semantic, person = self.layers
+        return current is cells and semantic is static and person is dynamic
+
+
 def change_frame(points, pose, inverse=False):
     x, y, yaw = pose
     c, s = math.cos(yaw), math.sin(yaw)
@@ -41,8 +74,8 @@ def voxel_keys(points, resolution):
     return np.ascontiguousarray(xyz).view(np.dtype((np.void,xyz.dtype.itemsize*3))).ravel()
 
 
-def cleared_by_depth(world_points, pose, geom, mount, depth):
-    """Centre and four local depth samples must all see through the old return."""
+def cleared_by_depth(world_points, pose, geom, mount, depth, *, full_patch=False):
+    """Test the registered depth along the ray to each historical 3-D hit."""
     base=change_frame(world_points,pose,inverse=True)
     mx,my,mz,pitch,roll=pc._mount_parameters(mount)
     optic=(base-(mx,my,mz)) @ pc._rotation(pitch,roll)
@@ -53,8 +86,20 @@ def cleared_by_depth(world_points, pose, geom, mount, depth):
     valid=(z>.15)&(u>=2)&(u<geom.width-2)&(v>=2)&(v<geom.height-2)
     out=np.zeros(len(z),bool)
     i=np.flatnonzero(valid)
-    samples=np.stack([depth[v[i]+dv,u[i]+du] for du,dv in ((0,0),(-2,-2),(2,-2),(-2,2),(2,2))])
-    out[i]=((samples>0)&(samples<=pc._MAX_DEPTH_MM)&(samples>(z[i]+.12)*1000)).all(axis=0)
+    if not i.size:
+        return out
+    if full_patch:
+        # Clipped stereo edges may lack a few pixels. Require a measured centre
+        # ray and 80% coverage, and let any valid foreground surface veto clearing.
+        offsets = [(du, dv) for dv in range(-2, 3) for du in range(-2, 3)]
+        samples = np.stack([depth[v[i]+dv, u[i]+du] for du, dv in offsets])
+        measured = (samples > 0) & (samples <= pc._MAX_DEPTH_MM)
+        farther = samples > (z[i]+.12)*1000
+        out[i] = measured[12] & (measured.sum(axis=0) >= 20) & (~measured | farther).all(axis=0)
+    else:
+        offsets = ((0,0),(-2,-2),(2,-2),(-2,2),(2,2))
+        samples = np.stack([depth[v[i]+dv, u[i]+du] for du,dv in offsets])
+        out[i] = ((samples > 0) & (samples <= pc._MAX_DEPTH_MM) & (samples > (z[i]+.12)*1000)).all(axis=0)
     return out
 
 

@@ -14,8 +14,9 @@ import time
 
 import numpy as np
 
-from .perception import (LatestTorsoPixels, _matching_range, _bbox_matches, _edge_direction, _mount_parameters, _valid_box,
-                         camera_geometry, person_boxes_for, target_observation)
+from .perception import (CameraGeometry, LatestTorsoPixels, _MAX_DEPTH_MM, _MIN_DEPTH_MM, _matching_range,
+                         _bbox_matches, _edge_direction, _mount_parameters, _valid_box, camera_geometry,
+                         optical_ray, person_boxes_for, target_observation, to_base)
 from .spatial_frames import camera_mount_edge, sensor_tree
 
 _TARGET_AGE_S = .35
@@ -74,6 +75,26 @@ class VisibleBearing:
 
 
 @dataclass(frozen=True)
+class TrialTurnObservations:
+    """Consecutive RGB bearings and matching ROI ranges available at this instant."""
+    previous_exposure: float
+    bearing: VisibleBearing
+    centers: tuple
+    previous_depth: float
+    current_depth: float | None
+    geometry: CameraGeometry
+
+    def axle_point_and_direction(self, mount):
+        g = self.geometry
+        u, v = np.asarray(self.centers).T
+        rays = optical_ray(u * g.width, v * g.height, g)
+        source, direction = np.column_stack((rays, np.ones(2)))
+        origin = (mount["camera_x_m"], mount["camera_y_m"], mount["camera_height_m"])
+        point, axis = to_base((source * self.previous_depth, direction), mount)
+        return point, axis - origin
+
+
+@dataclass(frozen=True)
 class LossSearch:
     generation: int
     identity: tuple
@@ -93,6 +114,7 @@ class LossSearch:
     search_bearing: VisibleBearing | None = None
     origin_direction: int = 0
     trial_metric: Person | None = None
+    turn_observations: TrialTurnObservations | None = None
 
     # A new negative detection refreshes the vision heartbeat, never the sighting.
     duration_s = 3.
@@ -174,6 +196,7 @@ class LiveSensorHub:
         self._ir_stop_enabled = ir_stop_enabled
         self._visual_trace=visual_trace
         self.binding = self.imu_calibration = None
+        self._registered_geometry = None
         self.tf_mount=self.sensor_tf=None
         self.lock = threading.Lock()
         self.generation = None
@@ -238,19 +261,21 @@ class LiveSensorHub:
 
     def calibration(self, binding):
         shape = (binding["depth_profile"]["height"], binding["depth_profile"]["width"])
-        camera_geometry(binding, shape)
+        geometry = camera_geometry(binding, shape)
         with self.lock:
             self.binding = binding
+            self._registered_geometry = geometry
             if self._mapping is not None:
                 self.frame_ready.set()
 
     def bind_camera(self, generation, binding, generation_source, *, gesture_after=None):
         shape = (binding["depth_profile"]["height"], binding["depth_profile"]["width"])
-        camera_geometry(binding, shape)
+        geometry = camera_geometry(binding, shape)
         with self.lock:
             if generation_source() != generation or not self._epoch(generation):
                 return False
             self.binding = binding
+            self._registered_geometry = geometry
             if self.tf_mount is not None:
                 # Camera recovery has already checked that the RGB-D binding and
                 # owner did not change. Optional IMU is requalified separately.
@@ -298,6 +323,8 @@ class LiveSensorHub:
         if type(gen) is not int or gen < 0 or (self.generation is not None and gen < self.generation):
             return False
         if gen != self.generation:
+            if self.generation is not None:
+                self._registered_geometry = None
             self.generation = gen
             self._map_selected_session = None
             self._map_sighting = None
@@ -490,7 +517,8 @@ class LiveSensorHub:
         self._trace_join_overwrite(discarded)
         return note
 
-    def target(self, target, candidates, correction=None, reacquire=None, *, early_generation=None):
+    def target(self, target, candidates, correction=None, reacquire=None, *, early_generation=None,
+               filter_rejections=()):
         target = _record(target)
         event = dict(target=target, candidates=candidates, correction=correction, reacquire=reacquire)
         cap, stamp = target["capture_id"], target["captured_at"]
@@ -500,6 +528,10 @@ class LiveSensorHub:
             key = (self.generation, stamp)
             frame = self.images.get(key)
             previous = self.targets.get(key)
+            if not candidates and filter_rejections and frame is not None and self._real_rgb(frame[1]):
+                box = self._single_height_rejection(filter_rejections, frame[1].shape)
+                if box is not None:
+                    event['size_only_box'] = box
             if early_generation is None and previous is not None and previous[0].get('continuing_owner'):
                 early = previous[0]
                 # The final event also carries diagnostics such as hits and
@@ -538,7 +570,8 @@ class LiveSensorHub:
                     self._sighting = self._loss = self._search_trial = None
                     self._note_visible_bearing(event, None, self.clock())
                 return
-            duplicate = previous is not None and all(previous[0].get(k) == event[k] for k in event)
+            duplicate = (previous is not None and previous[0].get('size_only_box') == event.get('size_only_box')
+                         and all(previous[0].get(k) == event[k] for k in event))
             if ident is not None and ident[1] <= self._retired_bindings.get(ident[0], 0):
                 ident = visual_identity = None
             if cap >= self._target_head[0]:
@@ -547,8 +580,12 @@ class LiveSensorHub:
                     self._revoke_contradicted_owner(target, cap, stamp)
                 if not duplicate:
                     self._note_map_search_box(event, frame, received)
-                elif previous[0].get("trial_bearing") is not None:
-                    event["trial_bearing"] = previous[0]["trial_bearing"]
+                    if real_rgb and ('size_only_box' in event or target.get('provisional') and candidates):
+                        self._link_size_only_bearing(event, frame, received)
+                else:
+                    for name in ("trial_bearing", "turn_predecessor", "size_only_bearing"):
+                        if name in previous[0]:
+                            event[name] = previous[0][name]
                 transfer = (self._visible_edge_transfer(event, ident, edge, received)
                             if edge and real_rgb and not duplicate else None)
                 if edge:
@@ -623,6 +660,36 @@ class LiveSensorHub:
             self.people_ready.set()
             return True
 
+    def can_continue_confirmed_person(self, target, capture_id, captured_at, generation):
+        """Check the selected session, its latest real RGB sighting and the new capture."""
+        identity = target.session_id, target.binding, target.track_id
+        with self.lock:
+            now = self.clock()
+            frame = self.images.get((generation, captured_at))
+            source = self.targets.get((generation, target.captured_at))
+            if source is None or self._owner_review_blocked(source[0], target.track_id):
+                return False
+            cap, stamp, head_owner = self._target_head
+            if target.provisional:
+                # The early exact-owner publication can retain the original
+                # owner, whereas the finalized trial carries only geometry.
+                # In both cases the saved real observation must still match.
+                previous = self._map_previous_box
+                saved = source[0]['target']
+                if (head_owner not in (None, identity) or saved.get('provisional') is not True
+                        or saved.get('detected') is not True or previous is None
+                        or previous[:2] != (identity, target.captured_at)
+                        or not _bbox_matches(previous[2], target.bbox)):
+                    return False
+            elif head_owner != identity:
+                return False
+            return (generation == self.generation and self._common_interlock(now) is None
+                    and (cap, stamp) == (target.capture_id, target.captured_at)
+                    and self._execution_identity == identity and target.captured_at > self._map_gate_floor
+                    and identity[1] > self._retired_bindings.get(identity[0], 0)
+                    and 0 <= now-captured_at < MAP_OBSERVATION_HORIZON_S
+                    and frame is not None and frame[0] == capture_id and self._real_rgb(frame[1]))
+
     def _note_map_anchor(self, event, frame, received, identity, previous):
         """Only a finalized sighting can replace the search origin of the measured person."""
         t = event['target']
@@ -652,6 +719,75 @@ class LiveSensorHub:
                 or review.get('color_conflict') or review.get('outcome') in ('unconfirmed', 'rejected')
                 or (review.get('crossing_owner') or {}).get('held')
                 or (review.get('association_review') or {}).get('active'))
+
+    def _owner_review_blocked(self, event, track_id):
+        review = event.get('reacquire') or {}
+        return self._search_review_blocked(event) or any(
+            track_id in (review.get(key) or ()) for key in
+            ('unresolved_color_track_ids', 'lower_color_conflict_track_ids',
+             'rejected_track_ids', 'deferred_track_ids'))
+
+    @staticmethod
+    def _single_height_rejection(rows, shape):
+        if len(rows) != 1 or not isinstance(rows[0], dict):
+            return None
+        row = rows[0]
+        score, pixels = row.get('score'), row.get('bbox')
+        if (row.get('reason') != 'min_height' or type(score) not in (int, float) or not .8 <= score <= 1.
+                or not isinstance(pixels, (tuple, list)) or len(pixels) != 4
+                or not all(type(x) in (int, float) for x in pixels)):
+            return None
+        h, w = shape[:2]
+        box = tuple(x / dim for x, dim in zip(pixels, (w, h, w, h)))
+        return box if _valid_box(box) else None
+
+    def _link_size_only_bearing(self, event, frame, received):
+        """An uninterrupted run of measured boxes can steer, even after the metric trial expires."""
+        t = event['target']
+        ident = tuple(t.get(k) for k in ('session_id', 'binding', 'track_id'))
+        cap, _, exposure = frame
+        old_cap, old_stamp, _ = self._target_head
+        source = self.targets.get((self.generation, old_stamp))
+        if (ident != self._execution_identity or event.get('trial_bearing')
+                or source is None or cap <= old_cap or self._common_interlock(received)
+                or not 0 <= received-exposure < MAP_OBSERVATION_HORIZON_S
+                or self._owner_review_blocked(event, ident[2])):
+            return
+        old = source[0]
+        b = event.get('size_only_box')
+        if b is not None:
+            if (t.get('status') != 'searching' or t.get('detected') is not False or
+                    t.get('reason') not in ('supported_candidate_temporarily_missing', 'no_real_detection')):
+                return
+        else:
+            # The first regular box can name the original owner again before
+            # MOT has a linked predecessor. Carry the visible angle across that
+            # boundary until normal tracked bearings or a real range take over.
+            people, b = event['candidates'], t.get('bbox')
+            if (not old.get('size_only_bearing') or t.get('provisional') is not True
+                    or t.get('detected') is not True or t.get('status') != 'following'
+                    or t.get('reason') != 'track_continuity' or t.get('last_seen_at') != t['captured_at']
+                    or not _valid_box(b) or len(people) != 1 or not isinstance(people[0], dict)
+                    or people[0].get('ambiguous') is not False or people[0].get('track_id') != ident[2]
+                    or not _bbox_matches(people[0].get('bbox'), b)):
+                return
+        prior = old.get('size_only_bearing') or old.get('trial_bearing')
+        if (prior is None or prior.identity != ident or prior.cap != old_cap
+                or prior.camera_generation != self.generation
+                or prior.exposure_s <= max(self._map_gate_floor, self._search_ir_veto_at)
+                or not 0 < exposure-prior.exposure_s <= _TARGET_AGE_S
+                or self._owner_review_blocked(old, ident[2])):
+            return
+        a = old.get('size_only_box') or old['target']['bbox']
+        # A horizontal pan can move the centre by over half the box width.
+        # Require actual image overlap and consistent width and height.
+        for axis in (0, 1):
+            x, y = a[axis+2]-a[axis], b[axis+2]-b[axis]
+            overlap = min(a[axis+2], b[axis+2])-max(a[axis], b[axis])
+            if overlap < .20*min(x, y) or min(x, y) < .75*max(x, y):
+                return
+        event['size_only_bearing'] = VisibleBearing(cap, self.generation, ident, exposure, received,
+                                                    (b[0]+b[2])*.5-.5)
 
     def _note_map_search_box(self, event, frame, received):
         """Keep turn-only evidence from consecutive, exclusive detector selections."""
@@ -696,7 +832,7 @@ class LiveSensorHub:
                 or people[0].get('ambiguous') is not False or people[0].get('track_id') != ident[2]
                 or not _bbox_matches(people[0].get('bbox'), box)):
             return
-        self._map_previous_box = ident, stamp, tuple(box)
+        self._map_previous_box = ident, stamp, tuple(box), exposure
         owner = self._execution_identity
         if (owner and ident[0] == owner[0] and ident[1] > owner[1]
                 and t.get('provisional') is True):
@@ -716,8 +852,17 @@ class LiveSensorHub:
                     or not self._continuous_boxes(box, previous[2])):
                 return
         trial = (t.get('provisional') is True and owner is not None and ident[0] == owner[0]
-                 and (ident == owner or ident[1] > owner[1])
-                 and self._continuous_boxes(box, previous[2]))
+                 and (ident == owner or ident[1] > owner[1]))
+        if trial and not self._continuous_boxes(box, previous[2]):
+            # Only lateral jumps are eligible for a second, exposure-scoped
+            # check by the map. This does not admit a trial range or identity.
+            old = previous[2]
+            heights = (box[3]-box[1], old[3]-old[1])
+            if (appearance in ('supported', 'trusted') and 0 < exposure-previous[3] <= _EDGE_CONTINUITY_S
+                    and abs(box[1]+box[3]-old[1]-old[3]) <= .30
+                    and min(heights) >= .5*max(heights)):
+                event['turn_predecessor'] = previous[1], previous[3]
+            trial = False
         if owner != ident and not trial and not (owner and ident[:2] == (owner[0], owner[1]+1)
                 and t.get('provisional') is False and review.get('reason') == 'supported_committed'
                 and committed.get('track_id') == ident[2] and committed.get('ambiguous_return') is False
@@ -1467,7 +1612,12 @@ class LiveSensorHub:
             return None
         captured = self._map_search_bearings.get(reported)
         selected = None
-        if resumed and cap > anchor.cap:
+        size_bearing = event.get('size_only_bearing')
+        if (size_bearing is not None and reported == identity and cap > anchor.cap
+                and size_bearing.cap == cap and size_bearing.exposure_s == image[2]):
+            kind = 'size_only_bearing'
+            selected = (stamp, size_bearing, size_bearing.direction)
+        elif resumed and cap > anchor.cap:
             kind = 'detector_miss'
         elif cap == anchor.cap and reported == identity:
             kind = 'visible_bearing'
@@ -1527,10 +1677,48 @@ class LiveSensorHub:
                     current_z = _matching_range(current_range[0], t)
                     if current_z is not None and abs(z-current_z) <= max(.20, .15*z):
                         metric = cached
+        turn = (self._trial_turn_observations(event, image[2], received)
+                if kind == 'candidate_pending' and 'turn_predecessor' in event else None)
         search = LossSearch(self.generation, identity, anchor.cap, anchor.exposure_s, direction, cap,
                             image[2], received, observed=True, evidence_kind=kind, search_bearing=steering,
-                            origin_direction=anchor.direction, trial_metric=metric)
+                            origin_direction=anchor.direction, trial_metric=metric, turn_observations=turn)
         return search, anchor if kind == 'visible_bearing' else None
+
+    def _trial_turn_observations(self, event, exposure, received):
+        stamp, old_exposure = event['turn_predecessor']
+        old_key = self.generation, stamp
+        previous = self.targets.get(old_key)
+        t = event['target']
+        old_depth = self.ranges.get(old_key)
+        new_depth = self.ranges.get((self.generation, t['captured_at']))
+        if previous is None or old_depth is None or self._registered_geometry is None:
+            return None
+        old_event = previous[0]
+        old = old_event['target']
+        old_box, box = old.get('bbox'), t['bbox']
+        if (not old.get('detected') or not old.get('provisional') or old.get('appearance_status') not in ('supported', 'trusted')
+                or self._search_review_blocked(old_event) or len(old_event['candidates']) != 1
+                or old_event['candidates'][0].get('ambiguous') is not False
+                or not _bbox_matches(old_box, event['candidates'][0].get('previous_bbox'))):
+            return None
+        owner = tuple(t[k] for k in ('session_id','binding','track_id'))
+        if owner != tuple(old[k] for k in ('session_id','binding','track_id')):
+            return None
+        prior_z = _matching_range(old_depth[0], old)
+        z = _matching_range(new_depth[0], t) if new_depth is not None else None
+        # A not-yet-published range can supply no distance. Only an established
+        # sequence with a measured predecessor may steer on the new ray alone.
+        # A present but unqualified range is an explicit withdrawal.
+        if prior_z is None or new_depth is not None and z is None:
+            return None
+        if any(not _MIN_DEPTH_MM <= value*1000 <= _MAX_DEPTH_MM for value in (prior_z,z) if value is not None):
+            return None
+        if new_depth is None and (self.clock()-old_exposure >= MAP_OBSERVATION_HORIZON_S
+                or not ('trial_bearing' in old_event or 'turn_predecessor' in old_event)):
+            return None
+        centers = tuple(((b[0]+b[2])*.5, (b[1]+b[3])*.5) for b in (old_box, box))
+        ray = VisibleBearing(t['capture_id'], self.generation, owner, exposure, received, centers[1][0]-.5)
+        return TrialTurnObservations(old_exposure, ray, centers, prior_z, z, self._registered_geometry)
 
     def _map_observations(self):
         loss = self._loss
@@ -2064,6 +2252,7 @@ class SensorSession:
                 sys.path.insert(0, str(self.legacy_root))
             from continuous_follow.hardware import BoardInput, ShadowMotor, session_lock
             from continuous_follow.runtime import ContinuousRuntime
+            from .person_continuity import DelayedPersonContinuation
             if self._stop.is_set():
                 return
             if self.parser.get("astra_depth", "backend") != "orbbec_sdk_v2":
@@ -2100,7 +2289,8 @@ class SensorSession:
                         target = values["target"]
                         early = (target.capture_id, target.captured_at) == runtime.early_target_source
                         values["attue_geometry_at_detection"] = early
-                        hub.target(target, values["candidates"], values.get("correction"), values.get("reacquire"))
+                        hub.target(target, values["candidates"], values.get("correction"), values.get("reacquire"),
+                                   filter_rejections=values.get("person_filter_rejections") or ())
                     elif event == "range":
                         hub.range(values["range"])
                     elif event == "gemini_imu_cleanup_error":
@@ -2261,6 +2451,10 @@ class SensorSession:
                 if not self._stop.is_set():
                     runtime = SensorRuntime(self.parser, event_tap, inputs=inputs, execute=False, motor=ShadowMotor(),
                                             record_video=False, record_dir=self.record_dir)
+                    runtime.person_continuity = DelayedPersonContinuation(runtime.person_continuity,
+                        lambda target, cap, stamp: hub.can_continue_confirmed_person(
+                            target, cap, stamp, inputs.capture_generation), max_gap_s=_EDGE_CONTINUITY_S,
+                        trial_window_s=MAP_OBSERVATION_HORIZON_S)
                     self.runtime = event_tap.owner = runtime
                     if self._stop.is_set():
                         runtime.request_stop("attue_close")

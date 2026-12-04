@@ -1,19 +1,17 @@
 """Production wiring for the single map route, independent of the motor clock."""
 import math
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
 from uuid import uuid4
 
-import numpy as np
-
 from .live_frontend import LiveFrontend
 from .live_sensor import MAP_OBSERVATION_HORIZON_S
-from .live_mapping import MappingWorker, ORIGIN
+from .live_mapping import MappingWorker, ORIGIN, has_source_depth
 from .live_record import SnapshotWriter
-from .perception import RESOLUTION, _MIN_DEPTH_MM, _MAX_DEPTH_MM, camera_geometry
+from .perception import RESOLUTION, camera_geometry
 from .planner import Pose
 from .start_area import StartArea
 from .swept_geometry import MEASURED_BODY
@@ -25,11 +23,12 @@ from .unified_world import UnifiedWorld
 class UnifiedNavigation:
     def __init__(self, hub, mount, log, run_dir, *, wheel_model, start_clear_m=0.,
                  follow_distance=1.4, pointcloud=None, scene_archive=True,
-                 visual_trace=False, contact_trace=False, clock=time.monotonic):
+                 visual_trace=False, contact_trace=False, moving_follow=False, clock=time.monotonic):
         self.hub, self.log, self.clock = hub, log, clock
         self.mount = mount
         self.world = UnifiedWorld(wheel_model, follow_distance=follow_distance,
-                                  camera_xy=(mount["camera_x_m"], mount["camera_y_m"]))
+                                  camera_xy=(mount["camera_x_m"], mount["camera_y_m"]),
+                                  moving_follow=moving_follow)
         self.run_id = uuid4().hex
         self.routes = UnifiedRoutePlanner(on_route=self._published, clock=clock, trace=self._route_trace,
                                          wheel_world=self.world)
@@ -40,6 +39,7 @@ class UnifiedNavigation:
         self.error = self.thread = None
         self.motor_floor = self._coordinate_fault = self._applied_fault = -math.inf
         self._scope = self._last_submission = None
+        self._world_submission_serial = 0
         self._waiting_person = None
         self._waiting_near = None
         self._waiting_near_lock = threading.Lock()
@@ -54,7 +54,7 @@ class UnifiedNavigation:
         self.mapper = MappingWorker(mount, clock=clock, visual_only=True, bridge_pending=True,
                                     trace=log.emit if visual_trace else None)
         self.frontend = LiveFrontend(hub, mount, log, clock, raw_fanout=True, newest_person_first=True,
-                                    classify_person_edges=True,
+                                    classify_person_edges=True, collect_background=False,
                                     wheel_model=wheel_model, on_visual=self.mapper.submit,
                                     visual_trace=visual_trace, contact_trace=contact_trace,
                                     prepare_write_snapshot=contact_trace, on_prepared_grid=self._deliver_depth,
@@ -156,17 +156,18 @@ class UnifiedNavigation:
         if (event == "attue_near_contact" or not self._motion_route_published or t-self._last_route_at >= .8
                 or phase in ("discarded", "ignored", "continuation", "continuation_waiting",
                              "local_evidence", "near_check_timing", "straight_cruise_review", "first_leg_published",
-                             "direct_route_from_raw", "rolling_edge_renewed", "rolling_edge_waiting_wheels")
+                             "moving_route_review", "same_capture_range_selected",
+                             "direct_route_from_raw", "rolling_edge_renewed", "rolling_edge_waiting_wheels",
+                             "same_capture_range_selected")
                 or (phase == "global_remainder_review" and fields.get("published"))
                 or event == "attue_route_map" and fields.get("age_ms", 0) >= 500):
             self.log.emit(event, phase=phase, t=t, **fields)
 
     @staticmethod
     def _has_source_depth(packet):
-        if packet.prepared_layers[0].max() >= 0:
-            return True
-        raw = packet.depth_mm
-        return bool(np.any((raw >= _MIN_DEPTH_MM) & (raw <= _MAX_DEPTH_MM)))
+        valid = getattr(packet, "source_depth_valid", None)
+        return (valid if valid is not None else
+                has_source_depth(packet.prepared_layers[0], getattr(packet, "depth_mm", None)))
 
     def _usable_depth(self, packet):
         # A far wall can leave every local cell unknown. Only in that case
@@ -223,7 +224,9 @@ class UnifiedNavigation:
                                if phase == "projection"), None)
         self.routes.submit_near_map(RouteMap(grid, ORIGIN, RESOLUTION, pose, stamp, packet.cap,
                                             static=static, dynamic=dynamic, source_depth_valid=True,
+                                            occupied_raster=getattr(packet, "occupied_raster", None),
                                             person_edges=getattr(packet, "person_edge_evidence", None),
+                                            static_depth_samples=getattr(packet, "static_depth_samples", None),
                                             hub_ready_at=getattr(packet, "hub_ready_s", None),
                                             grid_started_at=getattr(packet, "grid_started_s", None),
                                             grid_finished_at=getattr(packet, "grid_finished_s", None),
@@ -264,6 +267,9 @@ class UnifiedNavigation:
         if pose is None:
             return None
         grid, static, dynamic, _ = packet.prepared_layers
+        occupied = getattr(packet, "occupied_raster", None)
+        if occupied is not None and not occupied.matches(grid, static, dynamic):
+            occupied = None
         obs = SimpleNamespace(camera_generation=epoch[0], epoch=epoch[1], grid=grid, static=static,
                               dynamic=dynamic, pose=pose, depth_exposure_s=stamp, origin=ORIGIN,
                               resolution=RESOLUTION, quality="unified_odometry")
@@ -276,14 +282,20 @@ class UnifiedNavigation:
             # The marked start strip is operator evidence. Keep raw recorded observations intact.
             grid = grid.copy()
             grid[(grid < 0) & (static == 0)] = 0
+            if occupied is not None:
+                # The overlay changes unknown cells to free. Its positive mask is identical.
+                grid.setflags(write=False)
+                static.setflags(write=False)
+                occupied = replace(occupied, layers=(grid, static, dynamic))
         # _deliver_depth verifies the capture before the operator's start strip is applied.
         depth_view = None
         if getattr(packet, "binding", None) is not None:
             depth = packet.depth_mm
             depth_view = (depth, camera_geometry(packet.binding, depth.shape), self.mount)
         return RouteMap(grid, ORIGIN, RESOLUTION, pose, stamp, packet.cap, static=static,
-                        dynamic=dynamic, source_depth_valid=True,
+                        dynamic=dynamic, source_depth_valid=True, occupied_raster=occupied,
                         person_edges=getattr(packet, "person_edge_evidence", None), edge_depth=depth_view,
+                        static_depth_samples=getattr(packet, "static_depth_samples", None),
                         measured_cells=packet.prepared_layers[0] if added else None)
 
     def step(self):
@@ -311,6 +323,7 @@ class UnifiedNavigation:
             self.world.remember_gap_visual(visual)
         self.world.update_wheels(batch.wheels)
         self.world.update_visual(visual)
+        loss = self.world.compensate_trial_bearing(loss, self.mount)
         for decision in self.world.drain_wheel_gap_decisions():
             self.log.emit("attue_wheel_gap", **asdict(decision),
                           interval_ms=round((decision.end_s-decision.start_s)*1000., 3))
@@ -361,17 +374,26 @@ class UnifiedNavigation:
             # Deliver that correction even if neither the axle nor the CAP changed.
             steering = None
             if goal is not None and goal.mode in ('search', 'align', 'explore'):
-                steering = bearing if goal.mode == 'align' else getattr(loss, 'search_bearing', None)
+                steering = (bearing if goal.mode == 'align' and goal.evidence_kind != 'size_only_bearing'
+                            else getattr(loss, 'search_bearing', None))
             steering_cap = steering.cap if steering is not None else None
             key = None if goal is None else (goal.identity, goal.mode, goal.cap, goal.evidence_at,
-                                             goal.direction, goal.evidence_kind, steering_cap)
+                                             goal.direction, goal.evidence_kind, steering_cap, goal.course_velocity)
             scope = (session, epoch)
             old = self._last_submission
             pose_changed = (old is None or math.dist(old[2][:2],pose[:2]) >= .035
                             or abs(math.remainder(pose[2]-old[2][2],math.tau)) >= .04)
             if pose_changed or (scope,key) != old[:2]:
-                self.routes.submit(goal, None, session_id=session, epoch=epoch, pose=Pose(*pose))
-                self._last_submission = (scope,key,pose)
+                prior = old[3] if old is not None and old[0] == scope else None
+                paired_rgb_at = None
+                if (goal is not None and prior is not None and goal.mode == 'follow'
+                        and goal.cap == prior.cap and goal.identity == prior.identity):
+                    # Keep the true depth stamp and prove its matching RGB capture at ingress.
+                    paired_rgb_at = self.hub.metric_capture_anchor(goal.cap, goal.evidence_at, rgb_exposure=True)
+                self._world_submission_serial += 1
+                self.routes.submit(goal, None, session_id=session, epoch=epoch, pose=Pose(*pose),
+                                   world_serial=self._world_submission_serial, paired_rgb_at=paired_rgb_at)
+                self._last_submission = (scope,key,pose,goal)
             if key != self._last_goal_event or scope != self._scope:
                 source = (goal.evidence_kind if goal is not None else loss.evidence_kind if loss is not None
                           else 'visible_bearing' if bearing is not None else 'no_visual_direction')
@@ -382,9 +404,15 @@ class UnifiedNavigation:
                               cap=goal.cap if goal else None, owner=goal.identity if goal else None,
                               mode=goal.mode if goal else None, last_seen=goal.seen_at if goal else None,
                               target_xy=goal.target_xy if goal else None, station_xy=goal.station_xy if goal else None,
+                              measured_station_xy=goal.measured_station_xy if goal else None,
+                              course_velocity=goal.course_velocity if goal else None,
+                              captured_range_m=goal.captured_range_m if goal else None,
+                              follow_distance_m=self.world.follow_distance,
                               evidence_at=goal.evidence_at if goal else None,
                               evidence_kind=source, heading=goal.heading if goal else None,
                               direction=goal.direction if goal else None, steering_cap=steering_cap,
+                              steering_motion_compensated=bool(steering_cap and loss and loss.turn_observations
+                                  and loss.search_bearing is loss.turn_observations.bearing),
                               valid_until=goal.valid_until if goal else None,
                               detector_owner=owner, metric_owner=self.world.metric_owner, reason=reason)
                 self._last_goal_event, self._scope = key, scope

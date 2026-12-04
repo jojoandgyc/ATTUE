@@ -1,0 +1,105 @@
+--- a/car_control_modular/motor_rtu.py
++++ b/car_control_modular/motor_rtu.py
+@@ -1,10 +1,10 @@
+ """Bounded, single-request Modbus RTU transactions for the motor client.
+
+ This adapter never opens a device or retransmits a motion request. Ordinary
+-transactions fail latched. The continuous adapter alone may explicitly recover
+-an empty status-read timeout using a bounded read-only synchronization probe,
+-or an empty speed ACK using dual emergency STOPs and verified fresh standstill.
+-No motion is replayed; every other transaction failure remains latched.
++transactions fail latched. The continuous adapter may explicitly recover
++an empty status-read timeout using a bounded read-only synchronization probe.
++A fully validated late status with no driver error can enter cooperative STOP
++and resynchronization. Speed recovery uses dual STOPs and fresh standstill.
+ """
+ from __future__ import annotations
+
+@@ -64,6 +64,11 @@
+     return (function == 0x10 and address in (0x006D, 0x0076)
+             and request[4:7] == b"\x00\x01\x02" and request[7:9] == b"\x00\x00"
+             and len(request) == 11)
++
++
++def _normal_status_request(request):
++    return (len(request) == 8 and request[1] == 3 and request[2:4] in (b"\x00\x08", b"\x00\x12")
++            and request[4:6] == b"\x00\x0a")
+
+
+ class MotorRtuGuard:
+@@ -215,6 +220,16 @@
+         details["rx_hex"] = bytes(response[:64]).hex()
+         details["rx_length"] = len(response)
+         if error is not None:
++            if (type(error) is TimeoutError and details["stage"] in ("read", "validate")
++                    and details["expected_rx_length"] == len(response) == 25):
++                request = bytes.fromhex(details["tx_hex"])
++                if _normal_status_request(request):
++                    try:
++                        self._validate(request, bytes(response), 25)
++                    except RtuProtocolError as invalid:
++                        details["late_status_validation_error"] = str(invalid)
++                    else:
++                        details["late_status_error_code"] = int.from_bytes(response[9:11], "big")
+             self.rx_uncertain = True
+             reason = ("seq=%s stage=%s function=%s register=%s %s:%s" % (
+                 details["seq"], details["stage"], details["function"], details["register"],
+@@ -733,23 +748,25 @@
+                 self._lock.release()
+         return dict(registers=registers, recovery=dict(report))
+
+-    def can_recover_status_read_timeout(self, failed_sequence: int) -> bool:
++    def can_recover_status_read_timeout(self, failed_sequence: int, *, allow_complete_late=False) -> bool:
+         """Narrow opt-in, never a general-purpose clear-fault operation."""
+         row = self.last_transaction or {}
+         first = self._first_fault_transaction or {}
+         try:
+             request = bytes.fromhex(row.get("tx_hex", ""))
++            stage = row.get("stage")
++            empty = stage == "read" and row.get("rx_length") == 0
++            complete_late = (allow_complete_late and stage in ("read", "validate")
++                             and row.get("rx_length") == 25 and row.get("late_status_error_code") == 0)
+             return bool(
+                 self.rx_uncertain and failed_sequence is not None
+                 and row.get("seq") == first.get("seq") == failed_sequence
+                 and self._recovery_attempted_sequence != failed_sequence
+                 and row.get("error_type") == "TimeoutError"
+                 and not row.get("timeout_restore_error")
+-                and row.get("stage") == "read" and row.get("rx_length") == 0
++                and (empty or complete_late)
+                 and row.get("tx_written") == row.get("tx_length") == 8
+-                and len(request) == 8 and request[1] == 3
+-                and int.from_bytes(request[2:4], "big") in (0x0008, 0x0012)
+-                and request[4:6] == b"\x00\x0a"
++                and _normal_status_request(request)
+                 and self._reset_owner is not None and self._write_timeout_owner is not None)
+         except (TypeError, ValueError):
+             return False
+@@ -907,21 +924,22 @@
+     def begin_status_read_recovery(self, failed_sequence: int, *, budget_sec=1.) -> dict:
+         """Start a cooperative STOP/resynchronization window, without doing I/O.
+
+-        Only the same narrow empty ten-register status timeout is eligible.
+-        Subsequent steps share this immutable deadline; an empty probe never
+-        extends it. The caller remains the single motor owner between steps.
++        A ten-register empty or fully validated, fault-free late reply may
++        enter recovery. The late reply is discarded. All subsequent steps
++        share one immutable deadline under the single motor owner.
+         """
+         if not math.isfinite(float(budget_sec)) or not 0 < float(budget_sec) <= 1.:
+             raise ValueError("status recovery window must be positive and at most 1 second")
+-        if not self.can_recover_status_read_timeout(failed_sequence):
++        if not self.can_recover_status_read_timeout(failed_sequence, allow_complete_late=True):
+             raise RtuLinkUncertain("ineligible status-read timeout")
+         started = self._clock()
+         failed = dict(self.last_transaction)
+         self._recovery_attempted_sequence = failed_sequence
++        discarded = [failed["rx_hex"]] if failed["rx_length"] else []
+         report = dict(kind="status_read_pause", failed_sequence=failed_sequence,
+             failed_transaction=failed, started=started, deadline=started+float(budget_sec),
+             budget_sec=float(budget_sec), outcome="in_progress", phase="stop_right",
+-            transactions=[], discarded_late_frames=[], stop_acknowledged=[],
++            transactions=[], discarded_late_frames=discarded, stop_acknowledged=[],
+             fence_completed=False, empty_timeouts=0,
+             response_order_assumption="single_master_ordered_rtu")
+         self.last_recovery = report

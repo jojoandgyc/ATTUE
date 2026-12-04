@@ -135,15 +135,18 @@ class BoardConfig:
     ir_stop_enabled: bool
 
 
-def navigation_settings(mode):
+def navigation_settings(mode, *, forward_cruise_rpm=None):
     if mode == "unified":
-        from .unified_execution import FORWARD_CRUISE_RPM
+        from .unified_execution import FORWARD_CRUISE_STAGES
         from .unified_routes import DETOUR_BUDGET_S, HISTORY_FUSION_INTERVAL_S, MAP_VALID_S
 
+        cruise = FORWARD_CRUISE_STAGES[0] if forward_cruise_rpm is None else forward_cruise_rpm
         return dict(navigation_mode=mode, global_route_only=True, body_follow_enabled=False,
-                    forward_cruise_rpm=FORWARD_CRUISE_RPM, forward_follow_accel_scale=1.25,
+                    forward_cruise_rpm=cruise, moving_follow_enabled=cruise > FORWARD_CRUISE_STAGES[0],
+                    forward_follow_accel_scale=1.25,
                     rollback_history_policy="verified_coast_for_coordinates_v2",
                     navigation_frame="unified_odometry", route_decision_policy="map_global_route",
+                    unknown_grid_policy="traversable_unless_occupied",
                     motion_handoff_policy="versioned_route_progress", motion_continuity_policy="follow_remaining_geometry",
                     exploration_after_loss_s=10., route_search_enabled=True,
                     contact_recovery_policy="map_route_restriction", collision_handoff_policy="route_prefix",
@@ -155,7 +158,7 @@ def navigation_settings(mode):
                     motion_admission_min_window_ms=None)
     from .live_control import CONTINUITY_POLICY, PAIR_ADMISSION_WINDOW_S
     return dict(navigation_mode=mode, global_route_only=False, body_follow_enabled=True,
-                forward_cruise_rpm=None, forward_follow_accel_scale=1.,
+                forward_cruise_rpm=None, moving_follow_enabled=False, forward_follow_accel_scale=1.,
                 rollback_history_policy="verified_coast_for_depth_only_v1",
                 navigation_frame="local_odometry", route_decision_policy="on_new_evidence",
                 motion_handoff_policy="checked_window_and_clean_cancel_v2", motion_continuity_policy=CONTINUITY_POLICY,
@@ -274,6 +277,8 @@ def clocked_loop(executor, sensors, stop, errors, log, *, duration=0., clock=tim
     due=feedback_due=start
     parked_read_started = None
     steady_stop = getattr(executor, "steady_stop_for_polling", None)
+    read_start_by = getattr(executor, "feedback_read_start_by", None)
+    read_with_deadline = getattr(executor, "feedback_until", None)
     recovering=False
     link=None
     fence_recovery=getattr(executor,'fence_motor_recovery',None)
@@ -316,6 +321,10 @@ def clocked_loop(executor, sensors, stop, errors, log, *, duration=0., clock=tim
         urgent=getattr(executor,"urgent_stop_reason",None)
         deadline=getattr(executor,'wheel_feedback_deadline',None)
         refresh=getattr(executor,"feedback_refresh_needed",None)
+        if callable(read_start_by):
+            latest_read_start = read_start_by(clock(), deferred=deferred_feedback is not None)
+            if latest_read_start is not None:
+                feedback_due = min(feedback_due, latest_read_start)
         if (not recovering and not motor.feedback_recovery_active and callable(urgent)
                 and executor.last_pair and any(executor.last_pair)):
             reason=urgent(clock())
@@ -376,15 +385,35 @@ def clocked_loop(executor, sensors, stop, errors, log, *, duration=0., clock=tim
                     ran_control = clock()+1e-9 >= due
                     log.emit("attue_priority_hold", reason=reason, t=clock(), transition_retry=True)
             feedback_started=clock()
+            read_attempts = 0
             try:
-                executor.feedback()
+                if read_hold is None or not callable(read_with_deadline):
+                    executor.feedback()
+                else:
+                    stamp, until = read_hold
+                    # Keep at most one retry inside the original window. An
+                    # invalid sample does not create any new wheel authority.
+                    for read_attempts in (1, 2):
+                        attempt_started = clock()
+                        try:
+                            read_with_deadline(until)
+                            break
+                        except WheelFeedbackRejected:
+                            retry_at = clock()
+                            if read_attempts == 2 or urgent(retry_at):
+                                raise
+                            until = min(until, executor.delayed_feedback_deadline(retry_at))
+                            if clock() + (retry_at - attempt_started) >= until:
+                                raise
+                            read_hold = stamp, until
             except WheelFeedbackRejected as exc:
                 if read_hold is not None:
                     reason = urgent(clock()) or "wheel_history_gap"
                     executor.tick(force_hold_reason=reason)
                     log.emit("attue_feedback_read_hold", previous_sample_at=read_hold[0],
                              finish_by=read_hold[1], started_at=feedback_started,
-                             completed_at=clock(), outcome="invalid_sample", reason=reason)
+                             completed_at=clock(), outcome="invalid_sample", reason=reason,
+                             read_attempts=read_attempts)
                 if link is not None:
                     link.rejected()
                 rejected_feedback+=1
@@ -403,7 +432,7 @@ def clocked_loop(executor, sensors, stop, errors, log, *, duration=0., clock=tim
                 if read_hold is not None:
                     log.emit("attue_feedback_read_hold", previous_sample_at=read_hold[0],
                              finish_by=read_hold[1], started_at=feedback_started, completed_at=clock(),
-                             outcome="link_error", reason=str(exc))
+                             outcome="link_error", reason=str(exc), read_attempts=read_attempts)
                 if not motor.feedback_recovery_active or motor.communication_fault:
                     raise
                 if callable(fence_recovery):
@@ -440,7 +469,7 @@ def clocked_loop(executor, sensors, stop, errors, log, *, duration=0., clock=tim
                          started_at=feedback_started, completed_at=completed, reason=reason,
                          sampled_at=executor.history[-1][0] if executor.history else None,
                          feedback_read_rejected=getattr(executor, "delayed_feedback_rejection", None),
-                         outcome="stop" if reason else "feedback_restored")
+                         outcome="stop" if reason else "feedback_restored", read_attempts=read_attempts)
             parked_read_started = None
             if regular_poll and steady_stop(completed) is True:
                 # Leave time for the read itself so world-pose publication can
@@ -810,6 +839,7 @@ def run_board(root,config,duration,start_clear_m=0.,*,exploration=False):
                 from .unified_motor import UnifiedExecutor
                 nav = UnifiedNavigation(hub, config.mount, log, run, wheel_model=config.model,
                                         start_clear_m=start_clear_m, pointcloud=pointcloud,
+                                        moving_follow=config.info.get("moving_follow_enabled", False),
                                         scene_archive=config.info.get("scene_archive_enabled",True),
                                         visual_trace=config.info.get("visual_trace",False),
                                         contact_trace=config.info.get("contact_trace",False))
@@ -941,6 +971,8 @@ def run_board(root,config,duration,start_clear_m=0.,*,exploration=False):
 
 
 def main(argv=None):
+    from .unified_execution import FORWARD_CRUISE_STAGES
+
     p=argparse.ArgumentParser(description=__doc__)
     choice=p.add_mutually_exclusive_group(required=True)
     choice.add_argument("--check",action="store_true",help="static board preflight only")
@@ -950,6 +982,8 @@ def main(argv=None):
                    help="operator-verified flat open metres from the nose, in a one-metre-wide strip (0–2, default 0)")
     p.add_argument("--navigation",choices=("unified","legacy"),
                    help="route source (default: unified map); legacy selects the comparison controller")
+    p.add_argument("--forward-cruise-rpm", type=int, choices=FORWARD_CRUISE_STAGES,
+                   help="test a verified forward speed ceiling in unified navigation (default: 24)")
     p.add_argument("--exploration",action="store_true",
                    help="enable the optional explorer on legacy navigation; unified navigation includes search")
     p.add_argument("--body-follow",action=argparse.BooleanOptionalAction,default=None,
@@ -974,11 +1008,15 @@ def main(argv=None):
         if legacy_option and args.navigation == "unified":
             p.error("--[no-]body-follow and --follow-shadow select the legacy comparison controller")
         mode = args.navigation or ("legacy" if legacy_option else "unified")
-        cfg.info.update(navigation_settings(mode))
+        if mode != "unified" and args.forward_cruise_rpm is not None:
+            p.error("--forward-cruise-rpm requires unified navigation")
+        cfg.info.update(navigation_settings(mode, forward_cruise_rpm=args.forward_cruise_rpm))
         if mode == "unified":
             # Include validation of the actual default runtime imports in --check.
+            from .electronic_parking import check_status_fragment_support
             from .unified_motor import LATE_FEEDBACK_HOLD_S, UnifiedExecutor
             from .unified_session import UnifiedNavigation
+            cfg.info["partial_status_recovery"] = check_status_fragment_support()
             cfg.info["wheel_feedback_hold_limit_ms"] = round(1000 * LATE_FEEDBACK_HOLD_S)
             cfg.info["parked_feedback_period_max_ms"] = round(1000 * PARKED_FEEDBACK_PERIOD_S)
         else:

@@ -1,0 +1,120 @@
+--- a/car_control_modular/motor_rtu.py
++++ b/car_control_modular/motor_rtu.py
+@@ -19,4 +19,5 @@
+ # Total time for the stepped STOP/standstill check after a speed ACK timeout.
+ SPEED_WRITE_RECOVERY_WINDOW_SEC = 5.0
++_READ_TRACE_LIMIT = 8
+
+
+@@ -117,10 +118,31 @@
+
+     def _read_to(self, response: bytearray, count: int, deadline: float, details: dict) -> None:
++        if "read_trace" not in details:
++            details["read_trace"] = deque(maxlen=_READ_TRACE_LIMIT)
++        trace = details["read_trace"]
+         while len(response) < count:
+             remaining = self._remaining(deadline)
+             self.transport.timeout = remaining
+             details["read_calls"] += 1
+-            chunk = self.transport.read(count - len(response))
+-            received_at = self._clock()
++            requested = count - len(response)
++            chunk = b""
++            read_error = None
++            read_started = self._clock()
++            cpu_started = time.thread_time_ns()
++            try:
++                chunk = self.transport.read(requested) or b""
++            except Exception as exc:
++                read_error = type(exc).__name__
++                raise
++            finally:
++                received_at = self._clock()
++                read = dict(started_at=read_started, completed_at=received_at,
++                            wall_ms=(received_at-read_started)*1000.,
++                            thread_cpu_ms=(time.thread_time_ns()-cpu_started)/1.e6,
++                            requested_bytes=requested, received_bytes=len(chunk), received_hex=bytes(chunk[:64]).hex(),
++                            configured_timeout_s=remaining, deadline_at=deadline)
++                if read_error is not None:
++                    read["error_type"] = read_error
++                trace.append(read)
+             self._last_activity = received_at
+             if chunk and details["first_rx_ms"] is None:
+@@ -183,5 +205,12 @@
+
+     def _record(self, details: dict, response: bytearray, error) -> None:
+-        details["elapsed_ms"] = (self._clock() - details["started"]) * 1000
++        completed = self._clock()
++        details["elapsed_ms"] = (completed - details["started"]) * 1000
++        deadline = details.get("deadline_at")
++        if deadline is not None:
++            details["deadline_overrun_ms"] = max(0., (details.get("wire_completed_at", completed)-deadline)*1000.)
++        if "read_trace" in details:
++            details["read_trace"] = list(details["read_trace"])
++            details["read_trace_dropped"] = details["read_calls"] - len(details["read_trace"])
+         details["rx_hex"] = bytes(response[:64]).hex()
+         details["rx_length"] = len(response)
+@@ -250,12 +279,18 @@
+         started = self._clock()
+         timeout = self.timeout
++        deadline_source = "driver_timeout"
+         if budget_sec is not None:
+             if not math.isfinite(budget_sec) or budget_sec <= 0:
+                 raise TimeoutError("motor RTU transaction has no remaining budget")
++            if budget_sec < timeout:
++                deadline_source = "caller_budget"
+             timeout = min(timeout, budget_sec)
+         deadline = started + timeout
+         speed_deadline = getattr(self._speed_window, "deadline", None)
+         right_ack = getattr(self._speed_window, "right_ack_sequence", None)
++        bounded_feedback = speed_deadline is not None and request[1:2] == b"\x03"
+         if speed_deadline is not None:
++            if speed_deadline < deadline:
++                deadline_source = "feedback_hold" if bounded_feedback else "speed_ack"
+             deadline = min(deadline, speed_deadline)
+             # An already expired companion still needs an ordered, auditable
+@@ -270,6 +305,10 @@
+                    "first_rx_ms": None, "quiet_wait_ms": 0.0,
+                    "write_timeout_supported": self._write_timeout_owner is not None,
++                   "deadline_at": deadline, "deadline_source": deadline_source,
++                   "timeout_budget_ms": max(0., (deadline-started)*1000.), "driver_timeout_s": self.timeout,
+                    "rx_reset": "not_needed"}
+-        if speed_deadline is not None:
++        if bounded_feedback:
++            details["feedback_hold_deadline"] = speed_deadline
++        elif speed_deadline is not None:
+             details["speed_ack_deadline"] = deadline
+             if right_ack is not None:
+@@ -316,6 +355,8 @@
+             if self._write_timeout_owner is not None:
+                 self._write_timeout_owner.write_timeout = self._remaining(deadline)
++            details["tx_started_at"] = self._clock()
+             details["tx_written"] = self.transport.write(request)
+             self._last_activity = self._clock()
++            details["tx_completed_at"] = self._last_activity
+             if details["tx_written"] != len(request):
+                 raise RtuProtocolError("short serial write: %r of %d bytes" %
+@@ -337,4 +378,8 @@
+             error = exc
+         finally:
++            restore_started = self._clock()
++            details["wire_completed_at"] = restore_started
++            restore_cpu_started = time.thread_time_ns()
++            restore_result = "restored" if timeout_saved or write_timeout_saved else "not_needed"
+             try:
+                 if timeout_saved:
+@@ -343,4 +388,5 @@
+                     self._write_timeout_owner.write_timeout = saved_write_timeout
+             except Exception as restore_exc:
++                restore_result = "failed"
+                 details["timeout_restore_error"] = str(restore_exc)[:120]
+                 if error is None:
+@@ -348,4 +394,8 @@
+                     error = restore_exc
+             try:
++                restored = self._clock()
++                details["timeout_restore"] = dict(started_at=restore_started, completed_at=restored,
++                    wall_ms=(restored-restore_started)*1000.,
++                    thread_cpu_ms=(time.thread_time_ns()-restore_cpu_started)/1.e6, result=restore_result)
+                 self._record(details, response, error)
+             finally:

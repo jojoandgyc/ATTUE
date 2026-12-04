@@ -32,7 +32,7 @@ def measured(at=9.98):
 
 @pytest.mark.parametrize(('kind', 'expected'), [
     ('clear', 1.6), ('far_obstacle', .8), ('closer_obstacle', .30),
-    ('history_obstacle', .8), ('no_far_observation', .30),
+    ('history_obstacle', .8), ('unknown_corridor', 1.6),
     ('outside_depth_grid', .30), ('wall_at_entry', None)])
 def test_length_depends_on_actual_depth_and_history(kind, expected):
     view, archived = measured(), measured(9.92)
@@ -42,7 +42,7 @@ def test_length_depends_on_actual_depth_and_history(kind, expected):
         view.cells[50, 37] = 1
     elif kind == 'history_obstacle':
         archived.cells[50, 42] = 1
-    elif kind == 'no_far_observation':
+    elif kind == 'unknown_corridor':
         view.cells[:] = -1
         view.cells[10, 65] = 0  # Only a return away from the driving corridor.
     elif kind == 'outside_depth_grid':
@@ -55,6 +55,8 @@ def test_length_depends_on_actual_depth_and_history(kind, expected):
         assert leg is None and reason == 'near_route_obstructed' and hit is not None
     else:
         assert leg == Segment(expected, 0.) and reason == 'verified'
+    if kind == 'unknown_corridor':
+        assert view.cells[50, 35] == -1
 
 
 @pytest.mark.parametrize(('mode', 'xy', 'evidence', 'value'), [

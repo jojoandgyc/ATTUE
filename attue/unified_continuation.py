@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 
+from .evidence_map import change_frame, cleared_by_depth, occupied_cells
 from .planner import Pose, Segment
 from .source_sweep import patch_evidence
 from .spatial_frames import apply_planar, compose_planar, inverse_planar
@@ -24,13 +25,11 @@ NEAR_LOOKAHEAD_M = .30
 METRIC_APPROACH_LOOKAHEAD_M = 1.60
 
 
-def _occupied(frame):
-    occupied = np.asarray(frame.cells) == 1
-    if frame.static is not None:
-        occupied |= frame.static == 1
-    if frame.dynamic is not None:
-        occupied |= np.asarray(frame.dynamic, dtype=bool)
-    return occupied
+def _occupied(frame, region=None):
+    prepared = getattr(frame, "occupied_raster", None)
+    if prepared is not None:
+        return prepared.mask if region is None else prepared.mask[region]
+    return occupied_cells(frame.cells, frame.static, frame.dynamic, region)
 
 
 @dataclass(frozen=True)
@@ -93,9 +92,13 @@ class NearContact:
         return cls(frame, row, column, until)
 
     def cleared_by(self, newer):
+        return self.clearance_evidence(newer) is not None
+
+    def clearance_evidence(self, newer, *, check_height=False):
+        """Identify the newer observation that releases this particular witness."""
         old = self.frame
         if old.resolution != newer.resolution or newer.stamp <= old.stamp:
-            return False
+            return None
         size = old.resolution
         x = np.array([old.origin[0]+(self.column+.5)*size])
         y = np.array([old.origin[1]+(self.row+.5)*size])
@@ -108,7 +111,7 @@ class NearContact:
         c0, c1 = max(0, col-1), min(w, col+2)
         r0, r1 = max(0, row-1), min(h, row+2)
         if c0 >= c1 or r0 >= r1:
-            return False
+            return None
         observed = newer.observed_cells[r0:r1, c0:c1]
         cells = observed.copy()
         cells[newer.cells[r0:r1, c0:c1] == 1] = 1
@@ -117,8 +120,30 @@ class NearContact:
         if newer.dynamic is not None:
             cells[newer.dynamic[r0:r1, c0:c1].astype(bool, copy=False)] = 1
         origin = (newer.origin[0]+c0*size, newer.origin[1]+r0*size)
-        free, = patch_evidence(cells, origin, size, old.pose, newer.pose, x, y, size/2, size/2)
-        return free == 0
+        occupancy, = patch_evidence(cells, origin, size, old.pose, newer.pose, x, y, size/2, size/2)
+        if occupancy == 0:
+            return "new_full_evidence_free"
+        if occupancy == 1 or not check_height or newer.edge_depth is None:
+            return None
+        # Only the fusion worker compares depth images. Quick publication
+        # checks keep their original small 2-D patch and never retain an image.
+        cell = (self.row, self.column)
+        samples = old.static_depth_samples
+        if (samples is None or old.static is None or old.static[cell] != 1
+                or (old.dynamic is not None and old.dynamic[cell])
+                or (old.person_edges is not None and np.any((old.person_edges.cells == cell).all(axis=1)))):
+            return None
+        groups = np.flatnonzero((samples.cells == cell).all(axis=1))
+        if len(groups) != 1:
+            return None
+        index = groups[0]
+        start = int(samples.counts[:index].sum())
+        points = samples.points[start:start + samples.counts[index]]
+        depth, camera, mount = newer.edge_depth
+        if len(points) and cleared_by_depth(change_frame(points, old.pose), newer.pose, camera, mount,
+                                            depth, full_patch=True).all():
+            return "registered_depth_behind_contact"
+        return None
 
     def blocks(self, pose, segments, clearance):
         frame = self.frame
@@ -267,21 +292,6 @@ def wheels_support_direction(progress, segment):
     return True
 
 
-def terminal_observed(frame, start, segment, occupied=None):
-    """True when measured free space supports the endpoint of this forward arc."""
-    if occupied is None:
-        occupied = _occupied(frame)
-    end = segment.advance(start)
-    end_local = compose_planar(inverse_planar(frame.pose), (end.x, end.y, end.yaw))
-
-    def observed_free(r0, r1, c0, c1):
-        return (frame.observed_cells[r0:r1, c0:c1] == 0) & ~occupied[r0:r1, c0:c1]
-
-    support = first_contact(observed_free, occupied.shape, frame.origin, frame.resolution,
-                            end_local, 0., 0., 1., newly_swept=True)
-    return isinstance(support, tuple)
-
-
 def check_local_leg(progress, start, segment, frame, retained, now, *,
                     clearance, retained_contact=None, sources=(), braking_only=False,
                     max_distance=NEAR_LOOKAHEAD_M):
@@ -317,12 +327,6 @@ def check_local_leg(progress, start, segment, frame, retained, now, *,
             return None, hit, None
         if hit == "outside_map" and max_distance > NEAR_LOOKAHEAD_M:
             return None, "near_sweep_outside_map", None
-    if segment.distance > NEAR_LOOKAHEAD_M+1.e-8 and not braking_only:
-        # The ordinary short entry can use local unknown space. For a
-        # longer offer the camera must also have seen some free space in
-        # the new part of the terminal footprint, in the direction of travel.
-        if not terminal_observed(frame, start, segment, occupied):
-            return None, "near_extension_unobserved", None
     for pose, arc in sweeps:
         if (retained is not None and not retained.safe(pose, arc)) or (retained_contact is not None
                 and now < retained_contact.expires_at

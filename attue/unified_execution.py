@@ -11,7 +11,22 @@ from .swept_geometry import BRAKE_REACTION_S, MEASURED_BODY
 # error sweeps the long front overhang even when the axle centre is on path.
 ROUTE_CLEARANCE_M = .10
 FORWARD_CRUISE_RPM = 100
+FORWARD_CRUISE_STAGES = (24, 35, 45, 65)
+_STAGED_SWEEP_M = (.0, .45, .60, .85)
+_FORWARD_CURVATURE_RAD_M = .20
 _BRAKE_RESERVE_S = BRAKE_REACTION_S + .15  # includes one fresh wheel-feedback interval
+
+
+def gentle_forward_arc(segment):
+    """Allow forward arcs with a radius of at least five metres."""
+    return segment.distance > 0. and abs(segment.angle) <= _FORWARD_CURVATURE_RAD_M*segment.distance
+
+
+def forward_cruise_route(route):
+    """Only one sufficiently long, unrestricted follow arc can earn cruise evidence."""
+    return (route is not None and route.mode == 'follow' and len(route.segments) == 1
+            and route.speed_limit_rpm is None and route.reason in ('follow_station', 'global_first_leg')
+            and route.segments[0].distance >= _STAGED_SWEEP_M[1] and gentle_forward_arc(route.segments[0]))
 
 
 def tracking_body(clearance_m):
@@ -199,28 +214,27 @@ def segment_reached(segment, fraction, wheel_quantum=0.):
 def _join(legs, pose, clearance_m):
     best = None
     for index, leg in enumerate(legs):
-        score, frac, distance, yaw_error, _ = leg.project(pose)
+        score, frac, _, _, reference = leg.project(pose)
         if score <= clearance_m and (best is None or score < best[0] - 1e-5):
-            best = (score, index, frac)
+            best = (score, index, frac, reference)
     return None if best is None else best[1:]
 
 
 def route_join(route, pose):
     """Find the reachable segment and fraction from a measured axle pose."""
-    return _join(_route_legs(route), pose, route.clearance_m)
+    joined = _join(_route_legs(route), pose, route.clearance_m)
+    return None if joined is None else joined[:2]
 
 
 def route_remainder(route, pose):
     """Project onto the path. Preserve exact planned curve geometry after the join."""
-    legs = tuple(_route_legs(route))
-    join = _join(legs, pose, route.clearance_m)
+    join = _join(_route_legs(route), pose, route.clearance_m)
     if join is None:
         return None
-    i, fraction = join
-    leg = legs[i]
-    s = leg.segment
+    i, fraction, reference = join
+    s = route.segments[i]
     first = (Segment((1.-fraction)*s.distance, (1.-fraction)*s.angle),) if fraction < 1. else ()
-    return s.advance(leg.start, fraction), first + route.segments[i+1:]
+    return reference, first + route.segments[i+1:]
 
 
 def route_leg_remainder(route, pose, index, floor):
@@ -228,11 +242,11 @@ def route_leg_remainder(route, pose, index, floor):
     for i, leg in enumerate(_route_legs(route)):
         if i != index:
             continue
-        error, fraction, _, _, _ = leg.project(pose)
+        error, fraction, _, _, reference = leg.project(pose)
         if error > route.clearance_m or fraction + 1e-5 < floor or fraction >= 1.:
             return None
         segment = leg.segment
-        return segment.advance(leg.start, fraction), Segment(
+        return reference, Segment(
             (1.-fraction)*segment.distance, (1.-fraction)*segment.angle), fraction
     return None
 
@@ -245,7 +259,8 @@ class RouteFollower:
     motion evidence and room to brake. Progress comes from the measured pose.
     """
     def __init__(self, model, *, max_rpm, accel_rpm_s, brake_rpm_s, gap_pose_error=None,
-                 forward_cruise_rpm=None, straight_cruise_deadline=None, forward_follow_accel_scale=1.):
+                 forward_cruise_rpm=None, straight_cruise_deadline=None, forward_follow_accel_scale=1.,
+                 forward_follow_pace=None):
         if not all(math.isfinite(v) and v > 0 for v in (max_rpm, accel_rpm_s, brake_rpm_s, forward_follow_accel_scale)):
             raise ValueError("positive wheel limits required")
         self.model = model
@@ -253,6 +268,7 @@ class RouteFollower:
         self.forward_cruise_rpm = (self.max_rpm if forward_cruise_rpm is None else
                                    min(FORWARD_CRUISE_RPM, forward_cruise_rpm, model.max_rpm))
         self._straight_cruise_deadline = straight_cruise_deadline
+        self._forward_follow_pace = forward_follow_pace
         self.acceleration = accel_rpm_s
         self.forward_acceleration = accel_rpm_s * forward_follow_accel_scale
         self.braking = brake_rpm_s
@@ -563,6 +579,14 @@ class RouteFollower:
         peak = max(self.forward_cruise_rpm if requested_peak is None else requested_peak,
                    *map(abs, measured), *map(abs, acknowledged_pair))
         stop_distance = peak*self.model.circumference_m/60. * (_BRAKE_RESERVE_S + peak/(2.*self.braking))
+        if self.forward_cruise_rpm in FORWARD_CRUISE_STAGES[1:] and peak > FORWARD_CRUISE_STAGES[0]:
+            minimum = _STAGED_SWEEP_M[-1]
+            for lower, upper, near, far in zip(FORWARD_CRUISE_STAGES, FORWARD_CRUISE_STAGES[1:],
+                                               _STAGED_SWEEP_M, _STAGED_SWEEP_M[1:]):
+                if peak <= upper:
+                    minimum = near+(far-near)*(peak-lower)/(upper-lower)
+                    break
+            stop_distance = max(stop_distance, minimum)
         return self._straight_cruise_deadline(route, now, pose, acknowledged_route, stop_distance)
 
     def _accept(self, route, pose, measured_pair, now, execution_deadline, acknowledged_route):
@@ -627,7 +651,7 @@ class RouteFollower:
                 self._idle_reason = "route_unreachable"
             self._unjoined = (route, pose)
             return
-        index, fraction = join
+        index, fraction, _ = join
         if fraction >= 1. and index + 1 < len(legs):
             index, fraction = index + 1, 0.
         wheels = self._leg_wheels(legs[index].segment)
@@ -833,14 +857,15 @@ class RouteFollower:
         forward_tracking = (acknowledged_route is not None and self._arrival is None and not self._braking_for_join
                 and self._rejoin_route is None and self._unjoined is None and not pose_error
                 and self.feedback_path is None and acknowledged_pair and min(acknowledged_pair) > 0
-                and min(measured_pair) >= 0 and s.distance > 0. and abs(s.angle) <= .08)
+                and min(measured_pair) >= 0 and gentle_forward_arc(s))
         acceleration = self.acceleration
         if (forward_tracking and min(measured_pair) > 0 and self.route.mode == 'follow'
                 and self.route.reason in ('follow_station', 'global_first_leg')
                 and self.route.speed_limit_rpm is None and self.route is acknowledged_route
                 and getattr(self.route.source_goal, 'evidence_kind', None) == 'metric'):
             acceleration = self.forward_acceleration
-        if forward_tracking and self.forward_cruise_rpm > self.max_rpm and self._straight_cruise_deadline is not None:
+        if (forward_tracking and forward_cruise_route(self.route)
+                and self.forward_cruise_rpm > self.max_rpm and self._straight_cruise_deadline is not None):
             # Only the next ramped pair can reach the wire during this tick. On a
             # collinear handoff, reserve its stop inside the already observed arc.
             next_peak = min(self.forward_cruise_rpm, math.ceil(max(acknowledged_pair) + acceleration*dt))
@@ -849,9 +874,13 @@ class RouteFollower:
                                                                  requested_peak=next_peak))
         cruising = cruise_until-now > _BRAKE_RESERVE_S
         motion_limit = self.forward_cruise_rpm if cruising else self.max_rpm
+        pace = (self._forward_follow_pace(self.route, now, pose)
+                if forward_tracking and self._forward_follow_pace is not None else None)
         if linear:
             unit = self.model.circumference_m / 60.
             v = math.copysign(motion_limit * unit, s.distance)
+            if pace is not None:
+                v = min(v, pace)
             # Correct modest lateral/heading error without cutting across future legs.
             lateral = (-(pose.x-on_route.x)*math.sin(on_route.yaw)
                        + (pose.y-on_route.y)*math.cos(on_route.yaw))

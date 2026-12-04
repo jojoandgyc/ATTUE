@@ -7,9 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import numpy as np
 
 from attue.live_board import LEGACY, navigation_settings
 from attue.planner import Pose, Segment
+from attue.unified_execution import forward_cruise_route
 from attue.unified_motor import UnifiedExecutor
 from attue.unified_routes import _MapHistory, _solve, UnifiedRoutePlanner
 from test_unified_pipeline import Intent
@@ -17,7 +19,7 @@ from test_unified_routes import START, SCOPE, frame, goal, wait_for
 
 
 class CruiseBench:
-    def __init__(self, *, length=3., limit=300, cap=None, forward_follow_accel_scale=1.):
+    def __init__(self, *, length=3., limit=300, cap=None, forward_follow_accel_scale=1., speed=100):
         self.now = 10.
         self.pose = START
         self.g = goal(self.now, (length, 0.))
@@ -41,7 +43,7 @@ class CruiseBench:
         cfg = SimpleNamespace(max_rpm=limit, acceleration_rpm_s=100, deceleration_rpm_s=60)
         self.ctl = UnifiedExecutor(SimpleNamespace(write=self.write), self.model, cfg, state,
                                    SimpleNamespace(emit=lambda *args, **kw: None), threading.Event(), Intent, None,
-                                   forward_cruise_rpm=navigation_settings('unified')['forward_cruise_rpm'],
+                                   forward_cruise_rpm=speed,
                                    forward_follow_accel_scale=forward_follow_accel_scale,
                                    clock=lambda: self.now)
 
@@ -126,21 +128,19 @@ def test_default_forward_ramp_builds_from_ack_and_respects_speed_cap(speed_cap):
         assert base == faster and all(max(pair) <= speed_cap for pair in faster)
 
 
-@pytest.mark.parametrize('kind', ['unknown', 'occupied', 'operator_free', 'pivot', 'reverse', 'tight_curve',
+@pytest.mark.parametrize('kind', ['occupied', 'missing_depth', 'pivot', 'reverse', 'tight_curve',
                                   'unconfirmed', 'goal_expired', 'no_ack', 'limited_route'])
 def test_incomplete_clearance_or_unsupported_motion_gets_no_cruise_authority(kind):
     b = CruiseBench(cap=18 if kind=='limited_route' else None)
     b.tick(); b.tick()
     p, r, f, g = b.planner, b.route, b.raster, b.g
     m = p._motion
-    if kind in ('unknown', 'occupied'):
-        f.cells[49:52, 44:46] = -1 if kind=='unknown' else 1
-    if kind=='operator_free':
-        measured = f.cells.copy()
-        measured[49:52, 44:46] = -1
-        f = replace(f, measured_cells=measured)
+    if kind=='occupied':
+        f.cells[49:52, 44:46] = 1
+    if kind=='missing_depth':
+        f = replace(f, source_depth_valid=False, measured_cells=np.full_like(f.cells, -1))
     if kind in ('pivot','reverse','tight_curve'):
-        arc = {'pivot':Segment(0.,.5),'reverse':Segment(-3.,0.),'tight_curve':Segment(3.,.35)}[kind]
+        arc = {'pivot':Segment(0.,.5),'reverse':Segment(-3.,0.),'tight_curve':Segment(3.,.75)}[kind]
         r = replace(r,segments=(arc,))
     if kind=='goal_expired': g = replace(g,valid_until=b.now)
     if kind=='unconfirmed': g = replace(g,evidence_kind='provisional_range')
@@ -196,32 +196,28 @@ def test_endpoint_and_configured_max_still_limit_speed(length,limit):
     else:
         assert max(speeds) == limit
 
-@pytest.mark.parametrize('prior_kind,allowed', [('measured_floor', True), ('no_floor',False),
-                                               ('operator_only',False), ('expired',False),
-                                               ('old_hit',False), ('dynamic_uint8',False), ('wheel_gap',False)])
-def test_newly_entered_blind_floor_needs_registered_actual_depth(prior_kind, allowed):
+@pytest.mark.parametrize('obstacle_source', [None, 'fused_history', 'retained_static', 'retained_person', 'new_raw'])
+def test_newly_entered_unknown_cells_preserve_measured_obstacle_checks(obstacle_source):
     b = CruiseBench()
     b.tick(); b.tick()
     p = b.planner
-    f = replace(frame(b.now),pose=(0.,0.,0.))
-    # At the bumper and 0.9 m beyond it the forward-facing camera has no ground return.
-    f.cells[:, :41] = -1  # axle x < 2.1 m
-    old = replace(frame(b.now-2.),pose=(-1.2,0.,0.))
-    old.cells[:, :41] = -1
-    if prior_kind == 'operator_only':
-        measured=old.cells.copy(); measured[:] = -1
-        old=replace(old,measured_cells=measured)
-    if prior_kind == 'old_hit': old.cells[49:51,46:48] = 1
-    if prior_kind == 'dynamic_uint8':
-        mask = (old.cells*0).astype('uint8')
-        mask[49:51,46:48] = 1
-        old = replace(old,dynamic=mask)
-    if prior_kind == 'expired': old=replace(old,stamp=b.now-12.1)
-    if prior_kind == 'wheel_gap':
-        p._wheel_world=SimpleNamespace(gap_pose_error=lambda *args: .12)
-    p._cruise_floor_frames = () if prior_kind=='no_floor' else (old,)
-    proof = p._review_straight_cruise(b.route,f,None,p._geometry,p._motion,b.g,b.now)
-    assert (proof is not None) == allowed
+    current = replace(frame(b.now-.02, fill=-1), source_depth_valid=True)
+    hit = frame(b.now-.05, fill=-1)
+    hit.cells[49:51, 46:48] = 1
+    geometry, views, raw = p._geometry, (), None
+    if obstacle_source == 'fused_history':
+        history = _MapHistory(.1)
+        history.update(hit, SCOPE, 1)
+        geometry = history.update(current, SCOPE, 2)
+    elif obstacle_source in ('retained_static', 'retained_person'):
+        if obstacle_source == 'retained_person':
+            hit = replace(hit, dynamic=(hit.cells == 1).astype(np.uint8))
+        views = ((hit, b.now+.1),)
+    elif obstacle_source == 'new_raw':
+        raw = replace(hit, stamp=b.now-.01)
+    proof = p._review_straight_cruise(b.route,current,raw,geometry,p._motion,b.g,b.now,views)
+    assert (proof is not None) == (obstacle_source is None)
+    assert np.all(current.cells == -1)
 
 
 def test_collinear_extension_keeps_pair_only_inside_original_stopping_envelope():
@@ -351,7 +347,7 @@ def test_optional_review_discards_changed_authority_before_committing(interrupti
         else:
             p.withdraw(*scope, b.pose, 'paused')
         invoked.append(True)
-        assert cancelled()
+        assert cancelled() is (interruption != 'new_depth_obstacle')
         return proof, reason
 
     with patch.object(p, '_assess_straight_cruise', side_effect=change):
@@ -366,10 +362,54 @@ def test_unacknowledged_curved_offer_is_never_reviewed_as_the_current_route():
     p = b.planner
     with p._cv:
         p._publish(p._input, (Segment(3., .055),), START, 'follow_station', b.g.valid_until, 1)
-    with patch.object(p, '_assess_straight_cruise', side_effect=AssertionError('unusable pair')) as coverage:
-        p._review_current_cruise(b.raster, ('run', SCOPE))
-    assert not coverage.called and p._straight_review is None
+    offered = p.latest()
+    p._review_current_cruise(b.raster, ('run', SCOPE))
+    assert p._straight_review.route is b.route and p._straight_review.waiting_offer is offered
     assert p._motion.route is b.route and p._executing == b.route.revision
+    assert p.straight_cruise_deadline(b.route, b.now, b.pose, b.route, .45) > b.now
+    assert p.straight_cruise_deadline(offered, b.now, b.pose, b.route, .45) == -math.inf
+
+
+@pytest.mark.parametrize('arc', [Segment(1.803, .217), Segment(1.822, .163)])
+def test_measured_gentle_forward_curves_can_write_above_ordinary_limit(arc):
+    end = arc.advance(START)
+    b = CruiseBench(speed=65)
+    p = b.planner
+    b.g = replace(b.g, station_xy=(end.x, end.y), heading=end.yaw)
+    p.submit(b.g, None, session_id='run', epoch=SCOPE, pose=b.pose)
+    with p._cv:
+        p._publish(p._input, (arc,), START, 'follow_station', b.g.valid_until, 1)
+    b.route = p.latest()
+    assert forward_cruise_route(b.route)
+    assert not forward_cruise_route(replace(b.route, segments=(Segment(.30, .03),)))
+    assert not forward_cruise_route(replace(b.route, segments=(arc, Segment(.50, -.20))))
+    for _ in range(18):
+        b.tick()
+        p._review_current_cruise(b.raster, ('run', SCOPE))
+    assert p._straight_review is not None
+    assert max(rpm for side, rpm in b.sides if side == 'right') > 24
+    assert max(rpm for side, rpm in b.sides if side == 'left') > 24
+
+
+def test_cap276_curve_can_cruise_through_unknown_cells_with_real_depth_source():
+    arc = Segment(1.602, -.046)
+    end = arc.advance(START)
+    b = CruiseBench(speed=65)
+    p = b.planner
+    b.g = replace(b.g, station_xy=(end.x, end.y), heading=end.yaw)
+    p.submit(b.g, None, session_id='run', epoch=SCOPE, pose=b.pose)
+    with p._cv:
+        p._publish(p._input, (arc,), START, 'follow_station', b.g.valid_until, 1)
+    b.route = p.latest()
+    for _ in range(18):
+        b.tick(depth=False)
+        source = replace(frame(b.now, fill=-1), source_depth_valid=True,
+                         pose=(b.pose.x, b.pose.y, b.pose.yaw))
+        p.submit_near_map(source, epoch=SCOPE)
+        p._review_current_cruise(source, ('run', SCOPE))
+        assert np.all(source.cells == -1)
+    assert max(rpm for side, rpm in b.sides if side == 'right') > 24
+    assert max(rpm for side, rpm in b.sides if side == 'left') > 24
 
 
 def test_optional_review_skips_busy_publication_lock():
@@ -388,3 +428,47 @@ def test_optional_review_skips_busy_publication_lock():
         assert done.wait(1)
     worker.join(1)
     assert b.planner._straight_review is None
+
+
+def test_benign_arriving_depth_preserves_measured_corridor_without_reaging():
+    b = CruiseBench(speed=65)
+    b.tick(); b.tick()
+    p, source = b.planner, b.raster
+    assess = p._assess_straight_cruise
+
+    def new_depth(*args, cancelled):
+        proof, reason = assess(*args, cancelled=cancelled)
+        assert proof is not None
+        b.now += .015
+        p.submit_near_map(frame(b.now), epoch=SCOPE)
+        return proof, reason
+
+    with patch.object(p, '_assess_straight_cruise', side_effect=new_depth):
+        p._review_current_cruise(source, ('run', SCOPE))
+    assert p._straight_review.frame is source
+    assert p._near_map is not source
+    assert p.straight_cruise_deadline(b.route,b.now,b.pose,b.route,.42) == pytest.approx(source.stamp+.75)
+
+
+@pytest.mark.parametrize('tier', [35,45,65])
+def test_wheels_receive_each_cruise_stage_using_a_long_verified_first_leg(tier):
+    b = CruiseBench(speed=tier, length=2.)
+    p = b.planner
+    with p._cv:
+        p._publish(p._input, (Segment(2.,0.),), START, 'global_first_leg', b.g.valid_until, 1)
+    b.route = p.latest()
+    for _ in range(17):
+        b.tick()
+        p._review_current_cruise(b.raster, ('run', SCOPE))
+    assert ('left',tier) in b.sides and ('right',tier) in b.sides
+    assert max(value for _, value in b.sides) == tier
+
+
+def test_pacing_uses_live_metric_goal_and_stops_granting_prediction_after_expiry():
+    b = CruiseBench(speed=65)
+    p = b.planner
+    target = replace(b.g, target_xy=(2.5,0.), course_velocity=(.8,0.), follow_distance_m=1.4)
+    p.submit(target, None, session_id='run', epoch=SCOPE, pose=START)
+    assert p.forward_follow_pace(b.route,b.now,START) == pytest.approx(.88)
+    assert p.forward_follow_pace(b.route,b.now+.25,START) == pytest.approx(1.04)
+    assert p.forward_follow_pace(b.route,b.now+.451,START) is None

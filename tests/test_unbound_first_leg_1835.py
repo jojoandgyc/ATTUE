@@ -53,7 +53,7 @@ def test_pre_brake_handoff_checks_unbound_motion_and_preserves_the_issued_route(
         latest.cells[50, 42] = 1
         p.submit_near_map(latest, epoch=SCOPE)
     if case == 'endpoint_unseen':
-        # A cached hint by itself cannot admit the long suffix.
+        # The valid exposure can leave floor at the endpoint unknown.
         view.cells[:, :] = -1
         view.cells[10, 65] = 0
     if case == 'new_owner':
@@ -76,7 +76,7 @@ def test_pre_brake_handoff_checks_unbound_motion_and_preserves_the_issued_route(
         monkeypatch.setattr('attue.unified_routes.check_current_leg', renew_while_reviewing)
     p.set_motion(w)
     result = p._offer_first_leg(c)
-    assert result is (case in ('startup','stopped'))
+    assert result is (case in ('startup', 'stopped', 'endpoint_unseen'))
     assert p._executing == 183
     if result:
         assert p.latest().revision == 184

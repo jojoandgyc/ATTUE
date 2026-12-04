@@ -87,7 +87,8 @@ def project_history(sources, u, v, cosine, sine, cancelled):
     return outputs
 
 
-def raster(local, z, uv, ray_bins, boxes, person, witness, cell_bins, cell_dist, limits):
+def raster(local, z, uv, ray_bins, boxes, person, witness, cell_bins, cell_dist, limits, *,
+           collect_background=True):
     u, v = uv
     if (z.ndim != 2 or u.shape != z.shape or v.shape != z.shape or local.shape != (*z.shape, 3)
             or ray_bins.shape != z.shape or person.shape != z.shape or witness.ndim != 2 or cell_bins.shape != witness.shape
@@ -103,4 +104,5 @@ def raster(local, z, uv, ray_bins, boxes, person, witness, cell_bins, cell_dist,
                 person, witness, cell_bins, cell_dist, grid, static, dynamic, background)
     if rc != 0:
         raise RuntimeError("native depth raster rejected geometry or could not allocate workspace")
-    return grid, static, dynamic, local[background]
+    points = local[background] if collect_background and boxes is not None else np.empty((0, 3))
+    return grid, static, dynamic, points

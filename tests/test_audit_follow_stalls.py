@@ -3,7 +3,26 @@ from pathlib import Path
 from collections import defaultdict
 import unittest
 
-from scripts.audit_follow_stalls import _acknowledged_motion, _forward_follow_wait, _forward_response, audit
+from scripts.audit_follow_stalls import (
+    _acknowledged_motion, _forward_follow_wait, _forward_response, _metric_follow_distance, audit,
+)
+
+
+def test_follow_distance_uses_camera_offset_and_fresh_distinct_forward_points():
+    rows = defaultdict(list)
+    base = dict(mode="follow", evidence_kind="metric", session="one", epoch=[1, 0],
+                pose=[0.,0.,0.], target_xy=[2.4,0.], valid_until=7., follow_distance_m=1.4)
+    rows["attue_world_target"] = [
+        dict(base, cap=1, evidence_at=.9, emitted_at=1.),
+        dict(base, cap=1, evidence_at=.9, emitted_at=1.1),
+        dict(base, cap=2, evidence_at=2., emitted_at=2.1, target_xy=[2.9,0.]),
+        dict(base, cap=3, evidence_at=2.5, emitted_at=2.6, target_xy=[2.4,.5]),
+        dict(base, cap=4, evidence_at=3., emitted_at=4., valid_until=3.5),
+    ]
+    result = _metric_follow_distance(rows, 1., 5., {"camera_x_m": 1., "camera_y_m": 0.})
+    assert result["samples"] == 2
+    assert result["median_camera_range_m"] == 1.65
+    assert result["fraction_within_band"] == .5
 
 
 def test_forward_response_uses_the_wire_interval_and_counts_unreached_steps():

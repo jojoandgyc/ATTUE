@@ -77,9 +77,9 @@ def test_single_publisher_rechecks_shortened_endpoint_and_current_brakes(timing,
 
     with patch('attue.unified_routes.pending_route_contact', side_effect=during):
         accepted = p._offer_first_leg(c)
-    assert accepted is (change == 'clear')
+    assert accepted is (change in ('clear', 'unobserved'))
     if accepted:
-        assert len(routes) == 1 and routes[0].segments == (Segment(1.5711,0.),)
+        assert len(routes) == 1 and routes[0].segments == (Segment(new.station_xy[0], 0.),)
         assert routes[0].source_cap == 101
         offers = [r for r in trace if r.get('phase') == 'first_leg_published']
         assert len(offers) == 1 and offers[0]['station_trimmed']

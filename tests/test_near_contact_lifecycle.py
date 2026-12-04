@@ -26,6 +26,56 @@ def logged_planner(now, rows):
                                trace=lambda *args, **kw: UnifiedNavigation._route_trace(nav, *args, **kw))
 
 
+@pytest.mark.parametrize("gap", [False, True])
+def test_fusion_releases_sparse_contact_using_depth_at_its_measured_height(gap):
+    from test_static_depth_history import CELL, FAR, SLEEVE, exposure
+
+    rows = []
+    planner = logged_planner([10.], rows)
+    if gap:
+        bridge = SimpleNamespace(start_s=9.93, end_s=9.97)
+        planner._wheel_world = SimpleNamespace(recent_wheel_bridges=lambda *args: (bridge,))
+    source = exposure(9.9, [SLEEVE])
+    contact = NearContact.measured(source, *CELL)
+    later = replace(exposure(10., depth=FAR), source_depth_valid=True)
+    assert not contact.cleared_by(later)
+    with planner._cv:
+        planner._bind_epoch(SCOPE)
+        planner._set_near_contact(contact, "blocked", source)
+    planner.start()
+    try:
+        planner.submit_map(later, epoch=SCOPE)
+        wait_for(lambda: planner._map_revision == 1)
+        if gap:
+            assert planner._near_contact is contact
+            return
+        assert planner._near_contact is None
+        assert any(event == "attue_near_contact" and row.get("reason") == "registered_depth_behind_contact"
+                   and row["evidence_cap"] == later.cap for event, row in rows)
+    finally:
+        planner.close()
+
+
+def test_height_clearance_covers_all_measured_sources_of_the_retained_contact():
+    from test_static_depth_history import CELL, FAR, LEG, SLEEVE, exposure
+
+    old = exposure(1., [SLEEVE, LEG])
+    hit = NearContact.measured(old, *CELL)
+    partial = FAR.copy()
+    partial[47:] = 2000  # same column, chair leg still present below the sleeve
+    for depth in (partial, np.zeros_like(FAR)):
+        assert hit.clearance_evidence(exposure(2., depth=depth), check_height=True) is None
+    # Occupancy from another measured object vetoes clearing even if all
+    # the original samples have since been seen through at their heights.
+    assert hit.clearance_evidence(exposure(2., depth=FAR, cell_value=1), check_height=True) is None
+    clear = exposure(2., depth=FAR)
+    assert hit.clearance_evidence(clear, check_height=True) == "registered_depth_behind_contact"
+    assert hit.clearance_evidence(clear, check_height=False) is None
+    for source in (replace(old, static_depth_samples=None), replace(old, dynamic=old.cells == 1),
+                   replace(old, person_edges=SimpleNamespace(cells=np.array([CELL])))):
+        assert NearContact.measured(source, *CELL).clearance_evidence(clear, check_height=True) is None
+
+
 def test_retained_contact_trace_distinguishes_repeat_replacement_and_epoch_clear():
     rows = []
     planner = logged_planner([10.], rows)

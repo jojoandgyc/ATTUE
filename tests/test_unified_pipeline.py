@@ -22,9 +22,11 @@ def test_board_entry_selects_forward_cruise_for_unified_navigation_only():
     config = SimpleNamespace(info={})
     with patch.object(live_board, "preflight", return_value=config), patch.object(
             live_board, "run_board", return_value=0) as driver:
-        for options, expected in (([], 100), (["--navigation", "legacy"], None)):
+        for options, expected in (([], 24), (["--forward-cruise-rpm", "65"], 65),
+                                  (["--navigation", "legacy"], None)):
             assert live_board.main(["--drive", *options]) == 0
             assert driver.call_args.args[1].info["forward_cruise_rpm"] == expected
+            assert driver.call_args.args[1].info.get("moving_follow_enabled", False) == (expected == 65)
             assert driver.call_args.args[1].info["forward_follow_accel_scale"] == (1.25 if expected else 1.)
 
 
@@ -340,3 +342,46 @@ def test_board_launch_from_real_rgbd_publications_through_shutdown(tmp_path):
     modes = [e["mode"] for e in events if e["event"]=="attue_global_route" and e["segments"]]
     assert "search" in modes and "follow" in modes[modes.index("search")+1:]
     assert json.loads((run/"terminal.json").read_text())["stop_acknowledged"]
+
+
+def test_turn_compensated_person_goal_reaches_wheel_writer_after_leftward_coast():
+    from attue.planner import Pose
+    from attue.unified_routes import UnifiedRoutePlanner, _MapHistory
+    from test_turning_trial_bearing import TurningTrial
+    from test_unified_routes import frame
+
+    trial = TurningTrial()
+    trial.post(2, 10.18, .36)
+    trial.post(3, 10.78, .64)
+    _, _, goal = trial.verdict()
+    pose = Pose(*goal.pose)
+    now = [trial.now]
+    clock = lambda: now[0]
+    planner = UnifiedRoutePlanner(clock=clock)
+    planner.submit(goal, None, session_id='trial', epoch=goal.epoch, pose=pose)
+    evidence = _MapHistory(.10).update(frame(at=now[0]), goal.epoch, 1)
+    segments, reason, _ = _solve(goal, pose, evidence, ())
+    assert len(segments) == 1 and segments[0].distance == 0 and segments[0].angle < 0
+    with planner._cv:
+        assert planner._publish(planner._input, segments, pose, reason, goal.valid_until, 1)
+
+    state = SimpleNamespace(routes=planner, world=SimpleNamespace(epoch=goal.epoch, pose_at=lambda _: goal.pose),
+                            motion_scope=lambda _: ('trial', goal.epoch, None))
+    bus = Wire(clock)
+    config = SimpleNamespace(max_rpm=24, acceleration_rpm_s=100, deceleration_rpm_s=60)
+    writer = UnifiedExecutor(bus, Axle(), config, state, SimpleNamespace(emit=lambda *a, **kw: None),
+                             threading.Event(), Intent, None, clock=clock)
+    bus.executor = writer
+    # The last STOP has an ACK, but the wheels are still coasting to the left.
+    writer.last_pair = (0, 0)
+    writer.last_write = now[0] - .2
+    for left, right in [(-11, 0), (-4, 0)]:
+        writer.history.append((now[0]-.001, left, right, True))
+        writer.tick()
+        assert writer.last_pair == (0, 0)
+        now[0] += .06
+
+    writer.history.append((now[0]-.001, 0., 0., True))
+    writer.tick()
+    assert bus.sent[-1].left_rpm > 0 > bus.sent[-1].right_rpm
+    assert writer._acknowledged_route.source_cap == goal.cap

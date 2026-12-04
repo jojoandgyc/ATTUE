@@ -27,28 +27,23 @@ def test_rolling_raw_uses_measured_source_even_with_near_ground_blind_spot():
     assert not raw_supports_rolling_sweeps(source, [(Pose(8.,9.,0.), Segment(.30, 0.))], .1)
 
 
-def test_superseded_cruise_review_yields_between_floor_exposures(monkeypatch):
-    from attue import raster_native
-
+def test_superseded_cruise_review_yields_between_sweeps(monkeypatch):
+    from attue import unified_local
     current = raster(source_depth_valid=True)
-    latest_unknown = raster()
-    earlier_clear = raster(0)
-    floor = (earlier_clear, latest_unknown)
-    sweeps = [(Pose(*current.pose), Segment(.30, 0.))]
+    sweeps = [(Pose(*current.pose), Segment(.30, 0.)), (Pose(*current.pose), Segment(.40, .01))]
     visited = []
-    original = raster_native.conservative_floor
+    original = unified_local.first_contact
 
-    def project(codes, u, v, yaw):
-        visited.append(int(codes[0, 0]))
-        return original(codes, u, v, yaw)
+    def visit(*args, **kwargs):
+        visited.append(args[5])
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(raster_native, 'conservative_floor', project)
-    assert not raw_supports_rolling_sweeps(current, sweeps, .1, require_measured_free=True,
-                                          floor_frames=floor, cancelled=lambda: bool(visited))
-    assert visited == [-1]
+    monkeypatch.setattr(unified_local, 'first_contact', visit)
+    assert not raw_supports_rolling_sweeps(current, sweeps, .1, cancelled=lambda: bool(visited))
+    assert visited == [.30]
     visited.clear()
-    assert raw_supports_rolling_sweeps(current, sweeps, .1, require_measured_free=True, floor_frames=floor)
-    assert visited == [-1, 0]
+    assert raw_supports_rolling_sweeps(current, sweeps, .1)
+    assert visited == [.30, .40]
 
 
 @pytest.mark.parametrize("layer", ["cells", "static", "dynamic"])

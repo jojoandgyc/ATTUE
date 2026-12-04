@@ -38,6 +38,19 @@ class PersonEdgeRasterTests(unittest.TestCase):
         np.testing.assert_array_equal(evidence.points, ref_evidence.points)
         np.testing.assert_array_equal(evidence.cells, ref_evidence.cells)
 
+    def test_background_can_be_omitted_without_changing_collision_or_edge_evidence(self):
+        full, edge = mapping.prepare_current_with_edges(self.packet, MOUNT)
+        self.assertGreater(len(full[3]), 0)
+        for kernel in (raster_native.kernel, None):
+            with patch.object(raster_native, "kernel", kernel):
+                layers, actual = mapping.prepare_current_with_edges(
+                    self.packet, MOUNT, collect_background=False)
+            self.assertEqual(layers[3].shape, (0, 3))
+            for a, b in zip(layers[:3], full[:3]):
+                np.testing.assert_array_equal(a, b)
+            np.testing.assert_array_equal(actual.cells, edge.cells)
+            np.testing.assert_array_equal(actual.points, edge.points)
+
     def test_same_ground_cell_chair_leg_at_other_height_remains_static(self):
         _, edge = mapping.prepare_current_with_edges(self.packet, MOUNT)
         self.depth[358:366, 260:265] = 2000  # independent obstacle near floor

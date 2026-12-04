@@ -36,7 +36,7 @@ def _forward_follow_wait(events, start, end, stops):
         if g < 0 or k < 0:
             continue
         goal, tick = goals[g], tracking[k]
-        station, pose = goal.get("station_xy"), tick.get("pose")
+        station, pose = goal.get("measured_station_xy") or goal.get("station_xy"), tick.get("pose")
         if (goal.get("mode") != "follow" or goal.get("evidence_kind") != "metric"
                 or goal.get("session") is None or goal["session"] != tick.get("session")
                 or goal.get("epoch") is None or goal["epoch"] != tick.get("epoch")
@@ -92,6 +92,47 @@ def _forward_response(changes, feedback, sample_times, end):
                 median_abs_error_rpm=statistics.median(errors) if errors else None,
                 forward_steps_at_least_5rpm=steps, steps_observed_within_2rpm=len(rise_ms),
                 median_first_observed_within_2rpm_ms=statistics.median(rise_ms) if rise_ms else None)
+
+
+def _metric_follow_distance(events, start, end, mount):
+    """Measure reported camera-relative range once per accepted metric capture."""
+    if start is None or not all(name in mount for name in ("camera_x_m", "camera_y_m")):
+        return None
+    camera_x, camera_y = mount["camera_x_m"], mount["camera_y_m"]
+    ranges, errors, seen = [], [], set()
+    for row in events["attue_world_target"]:
+        if (row.get("mode") != "follow" or row.get("evidence_kind") != "metric"
+                or row.get("evidence_at") is None or row.get("valid_until") is None
+                or not start <= row["emitted_at"] < min(end, row["valid_until"])
+                or not row.get("pose") or not row.get("target_xy") or row.get("cap") is None):
+            continue
+        capture = (row["session"], tuple(row["epoch"]), row["cap"], row["evidence_at"])
+        if capture in seen:
+            continue
+        seen.add(capture)
+        x, y, yaw = row["pose"]
+        dx, dy = row["target_xy"][0]-x, row["target_xy"][1]-y
+        c, s = math.cos(yaw), math.sin(yaw)
+        forward, lateral = c*dx+s*dy-camera_x, -s*dx+c*dy-camera_y
+        if forward <= 0. or abs(lateral) > .12*forward:
+            continue
+        observed_range = row.get("captured_range_m")
+        distance = observed_range if observed_range is not None else math.hypot(forward, lateral)
+        ranges.append(distance)
+        setpoint = row.get("follow_distance_m")
+        station = row.get("measured_station_xy") or row.get("station_xy")
+        heading = row.get("heading")
+        if setpoint is None and station is not None and heading is not None:
+            # Old log records encode the desired camera position at the station.
+            ahead = (row["target_xy"][0]-station[0])*math.cos(heading)
+            ahead += (row["target_xy"][1]-station[1])*math.sin(heading)
+            setpoint = ahead-camera_x
+        if setpoint is not None and math.isfinite(setpoint) and setpoint > 0.:
+            errors.append(distance-setpoint)
+    in_band = sum(-.15 <= error <= .30 for error in errors)
+    return dict(samples=len(ranges), median_camera_range_m=statistics.median(ranges) if ranges else None,
+                setpoint_samples=len(errors), within_minus_15_plus_30cm=in_band,
+                fraction_within_band=in_band/len(errors) if errors else None)
 
 
 def _acknowledged_motion(events):
@@ -306,6 +347,12 @@ def audit(run, window=None):
     gaps=[b-a for a,b in zip(samp,samp[1:])]
     late=sum(gap>.15+1e-9 for gap in gaps)
     settings=config[0]["config"] if config else {}
+    motion = _acknowledged_motion(events)
+    if motion is not None:
+        lower, upper = (motion["first_nonzero_ack"], motion["observed_until"])
+        if window is not None and lower is not None:
+            lower, upper = max(lower, start+window[0]), min(upper, start+window[1])
+        motion["metric_follow_distance"] = _metric_follow_distance(events, lower, upper, settings.get("mount", {}))
     maps=events["attue_map"]
     epochs=[tuple(r["epoch"]) for r in sorted(maps,key=lambda r:r["published"]) if r.get("epoch") is not None]
     shadow=events["attue_follow_shadow"]
@@ -318,7 +365,7 @@ def audit(run, window=None):
             if elapsed>=0:
                 verified_to_ack.append(elapsed*1000.)
     result=dict(run=str(run.resolve()),control_ticks=len(ticks),zero_requests=len(stopped),
-        acknowledged_motion=_acknowledged_motion(events),
+        acknowledged_motion=motion,
         zero_request_ratio=len(stopped)/len(ticks),longest_zero_request_s=longest,
         zero_reasons=dict(Counter(r["reason"] for r in stopped)),
         control_gap_p95_ms=p95([dt*1000 for _,dt in intervals]),

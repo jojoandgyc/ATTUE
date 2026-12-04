@@ -3,6 +3,7 @@ import math
 import time
 
 from continuous_follow.hardware import BoardMotor, MotorFeedbackRecovering
+from car_control_modular.motor_rtu import MotorRtuGuard
 
 
 PARKING_CURRENT_A = 5.
@@ -11,7 +12,19 @@ PARK_STOP_REASONS = ("gesture_paused", "following_distance")
 TIMED_PARK_REASON = "duration_elapsed"
 
 
+def check_status_fragment_support():
+    protocol = getattr(MotorRtuGuard, "STATUS_FRAGMENT_PROTOCOL", None)
+    if protocol != "ordered_stop_fence_confirmed_stops_snapshot_v1":
+        raise RuntimeError("Selected motor runtime requires ATTUE's scripts/rtu-status-fragment.patch")
+    return protocol
+
+
 class ParkingBoardMotor(BoardMotor):
+    def open(self):
+        check_status_fragment_support()
+        super().open()
+        self.backend._rtu_guard.recover_partial_status = True
+
     def __init__(self, parser, navigation, stopping, log, *, clock=time.monotonic):
         super().__init__(parser)
         # The native gesture startup clears and reads both currents before waiting.
