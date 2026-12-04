@@ -8,14 +8,11 @@ import time
 from .live_control import CONTROL_PERIOD_S, PAIR_REFRESH_S, RECENT_PAIR_HOLD_S, Executor
 from .planner import Pose
 from .swept_geometry import BRAKE_REACTION_S
-from .unified_continuation import RouteProgress
-from .unified_execution import GlobalRoute, RouteFollower
+from .unified_continuation import LATE_FEEDBACK_HOLD_S, RouteProgress
+from .unified_execution import GlobalRoute, RouteFollower, _route_legs
 
 
 _PAIR_HISTORY_SPAN_S = 12.
-# Only the existing acknowledged pair may carry one read past the 150 ms
-# new-command cutoff. The deadline stays anchored to the measured sample.
-LATE_FEEDBACK_HOLD_S = .25
 
 
 @dataclass(frozen=True)
@@ -43,11 +40,22 @@ class _WheelSnapshot:
 
 
 class UnifiedExecutor(Executor):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, forward_cruise_rpm=None, forward_follow_accel_scale=1., **kwargs):
         super().__init__(*args, **kwargs)
+        if forward_cruise_rpm is not None:
+            forward_cruise_rpm = min(forward_cruise_rpm, self.cfg.max_rpm, self.model.max_rpm,
+                                     kwargs.get("pilot_rpm", math.inf))
+        self._straight_cruise_deadline = getattr(self.state.routes, "straight_cruise_deadline", None)
+        if self._straight_cruise_deadline is not None:
+            self.state.routes.straight_cruise_enabled = (forward_cruise_rpm or 0.) > self.limit
         self.follower = RouteFollower(self.model, max_rpm=self.limit,
+                                      forward_cruise_rpm=forward_cruise_rpm,
+                                      straight_cruise_deadline=self._straight_cruise_deadline,
                                       accel_rpm_s=self.cfg.acceleration_rpm_s,
-                                      brake_rpm_s=self.cfg.deceleration_rpm_s)
+                                      forward_follow_accel_scale=forward_follow_accel_scale,
+                                      brake_rpm_s=self.cfg.deceleration_rpm_s,
+                                      gap_pose_error=getattr(getattr(self.state, "world", None),
+                                                             "gap_pose_error", None))
         self._pending_command = None
         self._last_command = None
         self._acknowledged_route = None
@@ -60,14 +68,23 @@ class UnifiedExecutor(Executor):
         self._startup_write_window = None
         self._bounded_start_until = None
         self._transition_read = None
+        self.paced_transition_at = None
+        self._deceleration_support = None
         backend = getattr(self.motor, "backend", None)
         if hasattr(backend, "speed_pair_deadline"):
             backend.speed_pair_deadline = lambda: self._bounded_start_until
         self._speed_checks = None
         self._first_reservation_at = None
         self._recent_reads = deque(maxlen=8)
-        self._execution_deadline = getattr(self.state.routes, "execution_deadline", None)
+        self._route_update_deadline = getattr(self.state.routes, "execution_deadline", None)
+        self._moving_deadline = getattr(self.state.routes, "moving_deadline", None)
+        self._execution_deadline = self._wheel_route_deadline if self._moving_deadline else self._route_update_deadline
         self._resume_deadline = getattr(self.state.routes, "feedback_resume_deadline", None)
+
+    def _wheel_route_deadline(self, route):
+        if route is not None and route is self._acknowledged_route and self.last_pair and any(self.last_pair):
+            return self._moving_deadline(route)
+        return self._route_update_deadline(route)
 
     def _feedback_observed(self, stamp, speeds, observation):
         self._recent_reads.append(self.last_feedback_read)
@@ -127,12 +144,13 @@ class UnifiedExecutor(Executor):
             deadline = self._execution_deadline(attached) if self._execution_deadline else attached.valid_until
             if checked is not None and now < deadline:
                 error, projected, *_ = checked.path.project(pose)
-                if (error <= attached.clearance_m and command.segment_fraction <= projected + 1.e-5
+                pose_error = self.follower.route_pose_error(attached)
+                if (error + pose_error < attached.clearance_m and command.segment_fraction <= projected + 1.e-5
                         and projected < 1.):
                     index, fraction = command.segment_index, projected
                     wire_s = self.feedback_slot_guard_s + (self.last_feedback_read[1] if self.last_feedback_read else 0.)
                     budget = self.follower.execution_budget(speeds, pair, serial_handoff_s=wire_s,
-                                                            location=(checked, fraction))
+                                                            location=(checked, fraction), pose_error=pose_error)
             if budget is None:
                 attached = None
         return RouteProgress(attached, pose, index, fraction, stamp, *self.model.motion(*speeds),
@@ -183,9 +201,11 @@ class UnifiedExecutor(Executor):
         if command and (session,epoch) != (command.session_id,command.epoch):
             return "owner_or_camera_changed"
         route = self.state.routes.latest()
-        if (self._transition_read is not None and command is not None
-                and not command.permits_write(route, now)):
-            return "route_withdrawn"
+        if self._transition_read is not None and command is not None:
+            active = self._acknowledged_route
+            if (active is None or self._execution_deadline is None
+                    or not replace(command, valid_until=self._execution_deadline(active)).permits_write(route, now)):
+                return "route_withdrawn"
         if command and route and not route.segments and route.revision >= command.revision:
             # Distance arrival can finish the current validated pair and brake
             # on the normal clock. Measured restrictions still interrupt now.
@@ -230,8 +250,9 @@ class UnifiedExecutor(Executor):
         # Verify both motion estimates, including elapsed motion and braking,
         # against the same leg. Never extrapolate a new map pose or wheel sample.
         coast = now - stamp if refreshed else until - stamp
+        pose_error = self.follower.route_pose_error(route)
         if not all(self.follower._residual_fits(checked.path, origin, pair, route.clearance_m, stamp,
-                                                feedback_horizon=coast)
+                                                feedback_horizon=coast, pose_error=pose_error)
                    for pair in (speeds, self.last_pair)):
             return -math.inf, "swept_clearance"
         # Observing the historical pose can contend with a map correction.
@@ -297,14 +318,20 @@ class UnifiedExecutor(Executor):
     def confirm_partial_stop(self, route, event_at, verified_at, feedback=()):
         self._stop_receipt = None
         self._clear("guarded_partial_recovered")
-        self.state.invalidate_wheels(verified_at)
+        fence = getattr(self.state, "fence_verified_stop", None)
+        if fence is None:
+            self.state.invalidate_wheels(verified_at)
+            retained = False
+        else:
+            limit = self.cfg.max_rpm + max(10., self.cfg.max_rpm*.1)
+            retained = fence(route, event_at, verified_at, feedback, limit)
         self.history.clear()
         for row in feedback:
             self.history.append((row["timestamp"],row["left_rpm"],row["right_rpm"],True))
             self.state.feedback(row)
         self.last_pair,self.last_write = (0,0),verified_at
         self.log.emit("attue_partial_resume_floor",revision=route.revision,epoch=route.epoch,
-                      event_at=event_at,verified_at=verified_at)
+                      event_at=event_at,verified_at=verified_at,coordinates_retained=retained)
 
     def confirmed_steady_stop(self, now, owner):
         """A real dual STOP followed by two measured zeros in this same hold."""
@@ -400,6 +427,13 @@ class UnifiedExecutor(Executor):
         if (getattr(self, "_speed_checks", None) is not None and self._first_reservation_at is None
                 and self.pending_execution is not None):
             self._first_reservation_at = (self.sequence, now)
+        previous, command = self._last_command, self._pending_command
+        if (previous and previous.reason == "wheel_crossover" and command and self.last_pair
+                and self.history and self.history[-1][0] <= self.last_write
+                and any(old == 0 and asked != 0 for old, asked in
+                        zip(self.last_pair, (command.left_rpm, command.right_rpm)))):
+            # The new sign needs an encoder sample after the neutral pair reached the drive.
+            self._defer_for_feedback(now, None)
         if self._transition_read is not None:
             cmd = self._pending_command
             read_s = self._transition_read_budget(now)
@@ -438,7 +472,11 @@ class UnifiedExecutor(Executor):
                 until = min(until, self._execution_deadline(self.follower.route))
             measured = self.history[-1][1:3] if self.history else (math.inf,)
             peak = max(abs(command.left_rpm), abs(command.right_rpm), *map(abs, measured))
-            if done+BRAKE_REACTION_S+peak/self.follower.braking >= until:
+            if (self._deceleration_support is not None or done + BRAKE_REACTION_S + peak/self.follower.braking >= until):
+                window = self._deceleration_window(self.follower.route, now)
+                if window is not None:
+                    self._bound_transition_write(window)
+                    return
                 exc = self.cancel_error("braking_for_expiry")
                 exc.before_first_speed = exc.transition_expiring = True
                 raise exc
@@ -453,6 +491,14 @@ class UnifiedExecutor(Executor):
                 if done < complete_by:
                     if self._timed_transition_link():
                         self._bound_transition_write(complete_by)
+                    return
+                # An older slow status read can dominate the rolling maximum
+                # after two fresh reads have completed normally. Before giving
+                # this slot to the encoder, check the same measured braking
+                # corridor and timed two-register budget used at a paced join.
+                window = self._deceleration_window(self.follower.route, now)
+                if window is not None:
+                    self._bound_transition_write(window)
                     return
         super()._reserve_feedback_for_pair(now)
 
@@ -489,13 +535,22 @@ class UnifiedExecutor(Executor):
         return max((duration for stamp, duration in self._recent_reads if now-stamp <= RECENT_PAIR_HOLD_S),
                    default=math.inf)
 
+    def _on_acknowledged_leg(self, active, command):
+        previous = self._last_command
+        return (active is not None and active is self._acknowledged_route
+                and self._acknowledged_leg is not None and previous is not None and command is not None
+                and previous.revision == command.revision == active.revision
+                and previous.session_id == command.session_id == active.session_id
+                and previous.epoch == command.epoch == active.epoch
+                and previous.segment_index == command.segment_index
+                and self.last_pair == (previous.left_rpm, previous.right_rpm))
+
     def _transition_read_slot(self, active):
         """Reserve one real feedback read while the last ACK still fits its checked leg."""
         now = self.clock()
-        previous, command = self._last_command, self._pending_command
+        command = self._pending_command
         if (not self._timed_transition_link() or self._transition_read is not None
-                or self._acknowledged_route is not active or not previous or self._acknowledged_leg is None
-                or (previous.left_rpm, previous.right_rpm) != self.last_pair
+                or not self._on_acknowledged_leg(active, command)
                 or not self._recent_reads or not self.history or not self.history[-1][3]):
             return None
         stamp, left, right, _ = self.history[-1]
@@ -504,7 +559,9 @@ class UnifiedExecutor(Executor):
         read_s = self._transition_read_budget(now)
         pair_s = max(self.feedback_slot_guard_s, self.last_speed_pair_duration_s or CONTROL_PERIOD_S)
         peak = max(abs(left), abs(right), *map(abs, self.last_pair))
-        expires = min(previous.valid_until, command.valid_until, self._execution_deadline(active))
+        # The previous pair is already on the wire. Its receipt establishes
+        # which leg is moving; current permission comes from that same leg.
+        expires = min(command.valid_until, self._execution_deadline(active))
         # One status read, host dispatch and one pair. Later reads cannot renew the
         # upper bound for the same retained wheel command.
         brake_at = expires-BRAKE_REACTION_S-peak/self.follower.braking
@@ -518,8 +575,10 @@ class UnifiedExecutor(Executor):
         knot = self.state.world.pose_at(stamp)
         if knot is None or self.state.world.epoch != active.epoch:
             return None
+        pose_error = self.follower.route_pose_error(active)
         if not all(self.follower._residual_fits(self._acknowledged_leg.path, Pose(*knot), wheels,
-                       active.clearance_m, stamp, feedback_horizon=checked_until-stamp)
+                       active.clearance_m, stamp, feedback_horizon=checked_until-stamp,
+                       pose_error=pose_error)
                    for wheels in ((left, right), self.last_pair)):
             return None
         latest = self.state.routes.latest()
@@ -529,18 +588,112 @@ class UnifiedExecutor(Executor):
         if (checked + 2*status_timeout > checked_until or checked + read_s >= stamp+.15
                 or max(checked+read_s, self.speed_pair_not_before)+pair_s >= until
                 or self.stop.is_set() or scope != (active.session_id, active.epoch, None)
-                or self.state.world.epoch != active.epoch or not previous.permits_write(latest, checked)
+                or self.state.world.epoch != active.epoch
                 or not command.permits_write(latest, checked) or not latest.segments
                 or checked_until > latest_brake_at):
             return None
         start_by = min(checked_until-2*status_timeout, stamp+.15-read_s, until-pair_s-read_s)
         return _TransitionRead(stamp, start_by, until)
 
+    def _deceleration_window(self, active, dispatch_at):
+        """Fit one decreasing pair and its next status read on measured, compatible geometry."""
+        now = self.clock()
+        command = self._pending_command
+        if (not self._timed_transition_link() or not self._execution_deadline or not self.history
+                or self._transition_read is not None or not self._on_acknowledged_leg(active, command)
+                or not self._reducing_for_join(command) or not self.last_speed_pair_duration_s):
+            return None
+        stamp, left, right, valid = self.history[-1]
+        latest = self.state.routes.latest()
+        if (not valid or not self._recent_reads or self._recent_reads[-1][0] != stamp
+                or not 0. <= now-stamp < .15 or self.state.world.epoch != active.epoch
+                or self.stop.is_set() or self.state.motion_scope(now) != (active.session_id, active.epoch, None)
+                or not command.permits_write(latest, now) or not latest.segments):
+            return None
+        pose = self.state.world.pose_at(now)
+        if pose is None or self.state.world.epoch != active.epoch:
+            return None
+        measured, reduced = (left, right), (command.left_rpm, command.right_rpm)
+        if any(abs(w) > 1. and w*requested < 0. for w, requested in zip(measured, reduced)):
+            return None
+        wheels = (measured, self.last_pair, reduced)
+        peak = max(abs(w) for pair in wheels for w in pair)
+        brake_time = BRAKE_REACTION_S + peak/self.follower.braking
+        active_until = min(command.valid_until, self._execution_deadline(active))
+        # Two subsequent accepted status reads can establish a fresh estimate
+        # after an isolated stalled read, as for the existing restart budget.
+        wire_end = min(active_until, stamp + .15 - self._restart_read_budget())
+        dispatch_at = max(now, dispatch_at)
+        # A timed RTU write can be cut off at the actual boundary. For this
+        # decreasing pair use the measured wire span including both ACKs.
+        expected = dispatch_at + self.last_speed_pair_duration_s
+        paths = [(active, self._acknowledged_leg.path)]
+        stop_by = active_until
+        if expected >= active_until - brake_time:
+            # A newer route may cover the deceleration tail beyond A's budget.
+            # Its longer deadline alone gives no permission; the actual residual
+            # motion of the wheels must fit its checked entry arc too.
+            if latest is active or latest.revision <= active.revision:
+                return None
+            paths.append((latest, next(_route_legs(latest))))
+            stop_by = self._execution_deadline(latest)
+        if expected >= min(wire_end, stop_by - brake_time):
+            return None
+        horizon = max(.15, expected - now)
+        pose = Pose(*pose)
+        for route, leg in paths:
+            error = self.follower.route_pose_error(route)
+            if not all(self.follower._residual_fits(leg, pose, pair, route.clearance_m, now,
+                          feedback_horizon=horizon, pose_error=error) for pair in wheels):
+                return None
+        if (self.state.routes.latest() is not latest or self.state.world.epoch != active.epoch
+                or self.stop.is_set() or self.state.motion_scope(self.clock()) != (active.session_id, active.epoch, None)):
+            return None
+        support = paths[-1][0]
+        until = min(wire_end, self._execution_deadline(active),
+                    self._execution_deadline(support) - brake_time, stop_by - brake_time)
+        if max(self.clock(), dispatch_at) + self.last_speed_pair_duration_s >= until:
+            return None
+        self._deceleration_support = support if support is not active else None
+        return until
+
+    def _can_hold_to_speed_slot(self, active, retry_at):
+        """Check motion already on the wire until the next decision, without authorizing a write."""
+        now = self.clock()
+        command = self._pending_command
+        if (self._execution_deadline is None or not self._on_acknowledged_leg(active, command) or not self.history
+                or self._transition_read is not None or not now < retry_at <= now + CONTROL_PERIOD_S):
+            return False
+        stamp, left, right, valid = self.history[-1]
+        if (not valid or not stamp <= now or retry_at >= stamp + .15
+                or any(w * setpoint < 0 and abs(w) > 1. for w, setpoint in zip((left, right), self.last_pair))):
+            return False
+        pose = self.state.world.pose_at(now)
+        if pose is None:
+            return False
+        error = self.follower.route_pose_error(active)
+        path = self._acknowledged_leg.path
+        if not all(self.follower._residual_fits(path, Pose(*pose), pair, active.clearance_m, now,
+                   feedback_horizon=retry_at-now, pose_error=error) for pair in ((left, right), self.last_pair)):
+            return False
+        if (self.stop.is_set() or self.state.motion_scope(self.clock()) != (active.session_id, active.epoch, None)
+                or self.state.world.epoch != active.epoch):
+            return False
+        latest = self.state.routes.latest()
+        deadline = min(command.valid_until, self._execution_deadline(active))
+        peak = max(abs(left), abs(right), *map(abs, self.last_pair))
+        return (self.clock() < retry_at < deadline - BRAKE_REACTION_S - peak / self.follower.braking
+                and command.permits_write(latest, retry_at) and bool(latest.segments))
+
     def _write_transition(self, pair, now, ticket, active, options):
         """Write the reduced pair, retry after one covered read, or brake at the boundary."""
         try:
             if not options["deferred"]:
                 self._write_pair(pair, "wheel_transition", now, ticket, active, **options)
+                if self._deceleration_support is not None and self.last_pair == pair:
+                    self.log.emit("attue_deceleration_ack", sequence=self.sequence, t=self.clock(),
+                                  revision=active.revision, braking_revision=self._deceleration_support.revision,
+                                  acknowledged_pair=pair, ack_by=self._bounded_start_until)
                 return pair
             cause = "speed_pair_rate_limit"
         except self.cancel_error as exc:
@@ -565,6 +718,17 @@ class UnifiedExecutor(Executor):
             except self.cancel_error as exc:
                 exc.transition_retry = True
                 raise
+        if (cause == "speed_pair_rate_limit" and options["reserve_feedback"]
+                and self.speed_pair_not_before < self.feedback_slot_at
+                and not self.feedback_refresh_needed(self.speed_pair_not_before)
+                and (self._deceleration_window(active, self.speed_pair_not_before) is not None
+                     or self._can_hold_to_speed_slot(active, self.speed_pair_not_before))):
+            # No wire access in this tick. Recompute at the existing pacing
+            # boundary, with the last acknowledged pair still attached to A.
+            self.paced_transition_at = self.speed_pair_not_before
+            self.log.emit("attue_transition_paced", t=self.clock(), revision=active.revision,
+                          retained_pair=self.last_pair, requested_pair=pair, retry_at=self.paced_transition_at)
+            return pair
         self.log.emit("attue_transition_stop", t=self.clock(), revision=active.revision,
                       retained_pair=self.last_pair, requested_pair=pair, cause=cause)
         self._write_pair((0, 0), "wheel_transition_stop", self.clock(), ticket, active,
@@ -575,6 +739,7 @@ class UnifiedExecutor(Executor):
         if intent.stop:
             return
         now = self.clock()
+        guard_started = now
         command = self._pending_command
         check = None
         if self._speed_checks is not None:
@@ -600,7 +765,11 @@ class UnifiedExecutor(Executor):
         # Check again on each side of the wire, even for unchanged commands.
         coverage = getattr(world, "has_pose_at", None)
         path = self.follower.feedback_path
-        if coverage is not None and not self.follower.needs_rejoin_pose and path is None:
+        pose_error = self.follower.route_pose_error(self.follower.route)
+        fast = max(abs(command.left_rpm), abs(command.right_rpm)) > self.limit
+        crossover = command.reason == "wheel_crossover"
+        if (coverage is not None and not self.follower.needs_rejoin_pose and path is None
+                and not pose_error and not fast and not crossover):
             has_pose = coverage(now, epoch)
             join_ok = True
         else:
@@ -608,6 +777,30 @@ class UnifiedExecutor(Executor):
             has_pose = pose is not None
             join_ok = has_pose and self.history and self.follower.permits_rejoin(
                 command, Pose(*pose), self.history[-1][1:3], now)
+            if join_ok and crossover:
+                offered = self.state.routes.latest()
+                crossing = self.follower.crossover_pair(
+                    offered, Pose(*pose), self.history[-1][1:3], self.last_pair, now,
+                    self._execution_deadline or (lambda route: route.valid_until),
+                    requested=(command.left_rpm, command.right_rpm))
+                join_ok = self.follower.route is self._acknowledged_route and crossing is not None
+                if join_ok:
+                    peak = max(*map(abs, self.history[-1][1:3]), *map(abs, self.last_pair))
+                    ack_by = min(crossing[1], command.valid_until) - BRAKE_REACTION_S - peak/self.follower.braking
+                    join_ok = self.clock() < ack_by
+                    if join_ok and self._timed_transition_link():
+                        self._bound_transition_write(ack_by)
+            if join_ok and pose_error:
+                pairs = self.history[-1][1:3], (command.left_rpm, command.right_rpm)
+                join_ok = self.follower.gap_motion_fits(self.follower.route, command.segment_index,
+                                                        Pose(*pose), pairs, now, pose_error)
+            if join_ok and fast:
+                join_ok = (self._acknowledged_route is not None and self.last_pair
+                           and min(self.last_pair) > 0 and not pose_error and not self.follower.needs_rejoin_pose
+                           and path is None and self.follower.gap_motion_fits(
+                               self.follower.route, command.segment_index, Pose(*pose),
+                               (self.history[-1][1:3], self.last_pair,
+                                (command.left_rpm, command.right_rpm)), now, 0.))
         pose_epoch = world.epoch
         if check is not None:
             check["pose_checked_at"] = self.clock()
@@ -636,11 +829,37 @@ class UnifiedExecutor(Executor):
             raise self.cancel_error("owner_or_camera_changed")
         if not self.history or not self.history[-1][3] or not 0. <= now-self.history[-1][0] <= .15:
             raise self.cancel_error("wheel_history_gap")
-        if (not join_ok or not command.permits_write(self.state.routes.latest(), now)
-                or self._execution_deadline is not None and now >= self._execution_deadline(self.follower.route)):
-            raise self.cancel_error("new_action_revoked_pair")
+        revoked_by = None
+        if not join_ok:
+            revoked_by = "route_rejoin_or_braking_sweep"
+        elif not command.permits_write(self.state.routes.latest(), now):
+            revoked_by = "command_route_permission"
+        elif self._execution_deadline is not None and now >= self._execution_deadline(self.follower.route):
+            revoked_by = "route_execution_deadline"
+        elif fast:
+            until = min(command.valid_until, self.follower.cruise_until(self.follower.route, now, Pose(*pose),
+                        self._acknowledged_route, self.history[-1][1:3], self.last_pair,
+                        requested_peak=max(abs(command.left_rpm), abs(command.right_rpm))))
+            if now + (self.feedback_slot_guard_s if pair_start else 0.) >= until:
+                revoked_by = "straight_cruise_evidence"
+        if revoked_by:
+            exc = self.cancel_error("new_action_revoked_pair")
+            exc.decision_detail = revoked_by
+            raise exc
         if pair_start:
-            self._reserve_feedback_for_pair(now)
+            self._reserve_feedback_for_pair(self.clock())
+            if (self._bounded_start_until is not None and self.last_pair_wire_s is not None
+                    and now - self._recent_speed_span[0] <= RECENT_PAIR_HOLD_S
+                    and self._reducing_for_join(command)):
+                # This same guard runs once more between wheel registers. Price
+                # its current wall time alongside the last two *wire* spans.
+                ready = self.clock()
+                needed = self.last_pair_wire_s + (ready - guard_started)
+                if check is not None:
+                    check.update(remaining_pair_ms=(self._bounded_start_until-ready)*1000.,
+                                 estimated_pair_ms=needed*1000.)
+                if ready + needed >= self._bounded_start_until:
+                    self._defer_for_feedback(ready, None)
         elif self._startup_write_window or self._bounded_start_until is not None:
             # The companion gets the remainder of the original write window.
             # Never charge the estimated duration of a whole new pair here.
@@ -649,6 +868,13 @@ class UnifiedExecutor(Executor):
             if self._execution_deadline is not None:
                 until = min(until, self._execution_deadline(self.follower.route))
             brake_at = until - BRAKE_REACTION_S - peak/self.follower.braking
+            support = self._deceleration_support
+            if support is not None:
+                latest = self.state.routes.latest()
+                if (latest is None or not latest.segments or latest.revision < support.revision
+                        or not command.permits_write(latest, now)):
+                    raise self.cancel_error("new_action_revoked_pair")
+                brake_at = min(until, self._execution_deadline(support) - BRAKE_REACTION_S - peak/self.follower.braking)
             if self._bounded_start_until is not None:
                 self._bounded_start_until = min(self._bounded_start_until, brake_at)
                 brake_at = self._bounded_start_until
@@ -662,6 +888,7 @@ class UnifiedExecutor(Executor):
         now = self.clock()
         if self._motor_recovery_hold:
             raise RuntimeError("normal control invoked during motor recovery")
+        self.paced_transition_at = None
         prior = self._last_command
         if prior and self.last_pair != (prior.left_rpm, prior.right_rpm):
             self._transition_read = None
@@ -711,17 +938,26 @@ class UnifiedExecutor(Executor):
                 and (session, epoch) == (prior.session_id, prior.epoch)
                 and now < min(self.last_write + PAIR_REFRESH_S, prior.valid_until)
                 and (self._equivalent_offer_until is None or now < self._equivalent_offer_until)
-                and self.follower.can_keep_equivalent_offer(route, self._acknowledged_route, now,
-                                                            self._execution_deadline)):
-            if self._equivalent_offer_until is None:
-                # Anchor to the last real ACK when the first duplicate arrives.
-                # Later offers or speed changes on A cannot extend this window.
-                self._equivalent_offer_until = self.last_write + PAIR_REFRESH_S
-            offered = self._acknowledged_route
+                and self.follower.can_keep_equivalent_offer(
+                        route, self._acknowledged_route, now, self._execution_deadline,
+                        pose=Pose(*pose), measured=measured, pair=self.last_pair)):
+            # A near obstruction can arrive while the two stopping sweeps
+            # are checked. Consume that publication in this control cycle.
+            current = self.state.routes.latest()
+            if current is not route:
+                offered = route = current
+            elif self.clock() < min(self.last_write + PAIR_REFRESH_S, self._equivalent_offer_until or math.inf, prior.valid_until,
+                                    self._execution_deadline(self._acknowledged_route),
+                                    self._execution_deadline(route)):
+                if self._equivalent_offer_until is None:
+                    # Further offers cannot restart the existing refresh window.
+                    self._equivalent_offer_until = self.last_write + PAIR_REFRESH_S
+                offered = self._acknowledged_route
         command = self.follower.tick(None if hazard else offered, session_id=session, epoch=epoch,
                                      pose=Pose(*pose) if pose is not None else None,
                                      measured_pair=measured, now=now, execution_deadline=self._execution_deadline,
-                                     acknowledged_route=self._acknowledged_route)
+                                     acknowledged_route=self._acknowledged_route, acknowledged_pair=self.last_pair,
+                                     route_update_deadline=self._route_update_deadline)
         original_command = command
         if reserve_feedback and not hazard:
             command = self._prepare_start_slot(command, self.clock(), now)
@@ -766,10 +1002,14 @@ class UnifiedExecutor(Executor):
                               last_feedback_read_ms=1000.*self.last_feedback_read[1])
             if self._bounded_start_until is not None:
                 start_slot["bounded_start_ack_by"] = self._bounded_start_until
+        update_until = self._route_update_deadline(active) if self._route_update_deadline and active else None
         self.log.emit("attue_route_tracking", t=now, session=session, epoch=epoch,
                       revision=command.revision, segment=command.segment_index,
                       fraction=command.segment_fraction, pose=pose, measured_pair=measured,
                       requested_pair=pair, reason=reason,
+                      requested_motion_state="moving" if any(pair) else "stopped",
+                      verified_forward_cruise=max(map(abs, pair)) > self.limit,
+                      route_update_until=update_until if update_until is not None and math.isfinite(update_until) else None,
                       execution_deadline=deadline, **start_slot)
         try:
             write_before = self.last_write
@@ -816,7 +1056,8 @@ class UnifiedExecutor(Executor):
             else:
                 speeds = feedback[1:3]
                 waiting = restored and (active is None or reason in ("route_expired", "braking_for_expiry",
-                                                                     "route_departure"))
+                                                                     "route_departure", "wheel_gap_pose_uncertain"))
+                gap_replan = reason == "wheel_gap_pose_uncertain" and previous != reason
                 completed = self.follower.completed_route
                 if completed is not None and self.last_pair == (0, 0):
                     self.state.routes.set_motion(progress, completed=completed)
@@ -824,7 +1065,7 @@ class UnifiedExecutor(Executor):
                     self.log.emit("attue_route_completion_reported", revision=completed.revision,
                                   cap=completed.source_cap, t=self.clock(), feedback_at=feedback[0],
                                   measured_pair=speeds, acknowledged_pair=self.last_pair)
-                elif waiting or self.follower.request_settled_replan(speeds, self.last_pair):
+                elif waiting or gap_replan or self.follower.request_settled_replan(speeds, self.last_pair):
                     self.state.routes.set_motion(progress, replan=True)
                 else:
                     self.state.routes.set_motion(progress)
@@ -848,3 +1089,4 @@ class UnifiedExecutor(Executor):
             self._pending_command = None
             self._startup_write_window = None
             self._bounded_start_until = None
+            self._deceleration_support = None

@@ -25,13 +25,14 @@ from .planner import Grid, Pose, Segment, body_box, swept_clear
 from .spatial_frames import apply_planar, inverse_planar
 from .swept_geometry import BRAKE_REACTION_S, MEASURED_BODY
 from .unified_continuation import (
-    NEAR_DEPTH_MAX_AGE_S, NearContact, RouteProgress, _occupied, bounded_local_segment, braking_within_leg, check_continuation, checked_leg_join,
-    continuation_deadline, near_braking_contact, wheels_support_direction, PERSON_CONTACT_S, STATIC_CONTACT_S,
+    LATE_FEEDBACK_HOLD_S, NEAR_DEPTH_MAX_AGE_S, NearContact, RouteProgress, _occupied, bounded_local_segment, braking_within_leg, check_continuation, checked_leg_join,
+    continuation_deadline, continuation_reserve, near_braking_contact, wheels_support_direction, PERSON_CONTACT_S, STATIC_CONTACT_S,
+    NEAR_LOOKAHEAD_M, METRIC_APPROACH_LOOKAHEAD_M, terminal_observed,
 )
-from .unified_execution import GlobalRoute, ROUTE_CLEARANCE_M, route_remainder, segment_join, segment_reached, tracking_body
+from .unified_execution import GlobalRoute, ROUTE_CLEARANCE_M, route_leg_remainder, route_remainder, segment_join, segment_reached, tracking_body
 from .unified_local import (braking_sweeps, check_current_leg, clear_braking_window, clear_outside_sweeps,
                             joins_checked_suffix, pending_route_contact, raw_supports_rolling_sweeps,
-                            recheck_join_braking, review_committed_view, review_remaining_contacts, route_sweeps,
+                            recheck_join_braking, remaining_near_contact, review_committed_view, review_remaining_contacts, route_sweeps,
                             SweptCellProof, sweep_world_bounds)
 
 
@@ -64,7 +65,13 @@ class RouteMap:
     person_edges: object = field(default=None, repr=False, compare=False)
     # Original registered depth, intrinsics and mount for historical fusion.
     edge_depth: tuple | None = field(default=None, repr=False, compare=False)
+    # Preserve sensor evidence when an operator-confirmed start strip overlays cells.
+    measured_cells: object = field(default=None, repr=False, compare=False)
     occupied_bounds: tuple | None = field(init=False, repr=False, compare=False, default=None)
+
+    @property
+    def observed_cells(self):
+        return self.cells if self.measured_cells is None else self.measured_cells
 
     def prepare_contact_bounds(self):
         """At ingress, seal the bounds of every positive cell in this immutable snapshot."""
@@ -139,6 +146,21 @@ class _Geometry:
     stamp: float
     clearance: float = ROUTE_CLEARANCE_M
     observed: bool = True
+    retained_contact: NearContact | None = None
+
+    # Present only when a wheel gap extended an older hit into other cells.
+    measured_grid: Grid | None = None
+
+    def measured_history(self):
+        return self if self.measured_grid is None else replace(self, grid=self.measured_grid, measured_grid=None)
+
+    def for_solve(self, pose, contact, now):
+        # The witness belongs to the exposure that measured it. Keep it
+        # alongside this immutable solve, at the existing tracking clearance.
+        if contact is not None and now >= contact.expires_at:
+            contact = None
+        geometry = self.for_pose(pose)
+        return geometry if geometry.retained_contact is contact else replace(geometry, retained_contact=contact)
 
     def for_pose(self, pose, maximum=ROUTE_CLEARANCE_M):
         # If the nominal route begins alongside a measured wall, the tracker
@@ -153,6 +175,8 @@ class _Geometry:
         return Pose(pose.x-self.origin[0], pose.y-self.origin[1], pose.yaw)
 
     def safe(self, start, leg):
+        if self.retained_contact is not None and self.retained_contact.blocks(start, (leg,), self.clearance):
+            return False
         # swept_clear uses positive path length for its envelope. Checking
         # a reverse primitive backwards covers exactly the same chassis sweep.
         if leg.distance < 0:
@@ -169,7 +193,8 @@ class _MeasuredGrid(Grid):
 
 class _MapHistory:
     """Single-writer rolling map. Transient people have independent timestamps."""
-    def __init__(self, resolution, size=16.):
+    def __init__(self, resolution, size=16., *, wheel_world=None):
+        self.wheel_world = wheel_world
         self.static = HistoryMap(resolution, STATIC_CONTACT_S, size, conservative_free=False)
         self.dynamic = HistoryMap(resolution, PERSON_CONTACT_S, size, conservative_free=False)
         self.person_edges = PersonEdgeHistory(resolution, PERSON_CONTACT_S, STATIC_CONTACT_S)
@@ -183,6 +208,46 @@ class _MapHistory:
         pending.dynamic = self.dynamic.fork()
         pending.person_edges = self.person_edges.fork()
         return pending
+
+    def _collision_cells(self, world, origin, pose, stamp, epoch, bridges, oldest_hit):
+        """Allow for relative pose error only around surviving older hits.
+
+        Build a temporary collision envelope. The measurement history and its
+        timestamps stay intact, and reobserved or expired cells shed the margin.
+        """
+        occupied = world == 1
+        if not bridges:
+            return occupied
+        rows, cols = np.nonzero(oldest_hit < bridges[-1].end_s)
+        if not len(rows):
+            return occupied
+        res = self.static.resolution
+        radii = np.hypot(origin[0]+(cols+.5)*res-pose[0], origin[1]+(rows+.5)*res-pose[1]) + .71*res
+        first_gap = np.searchsorted([gap.end_s for gap in bridges], oldest_hit[rows, cols], side="right")
+        pad_cells = np.zeros(len(rows), dtype=np.int32)
+        for i in np.unique(first_gap):
+            move, yaw = self.wheel_world.gap_map_error(epoch, bridges[i].start_s, stamp)
+            if not math.isfinite(move + yaw):
+                # A different epoch won the race. The worker discards this revision.
+                return np.ones_like(occupied)
+            selected = first_gap == i
+            chord = 2.*math.sin(min(math.pi, yaw)*.5)
+            pad_cells[selected] = np.minimum(max(world.shape), np.ceil((move+radii[selected]*chord)/res))
+        # Group only the positive cells, using a few bounded distance buckets.
+        # Newer hits do not inherit error from gaps before their own exposure.
+        sizes = np.unique(pad_cells[pad_cells > 0])
+        if not len(sizes):
+            return occupied
+        previous = 0
+        for group in np.array_split(sizes, min(8, len(sizes))):
+            cells = group[-1]
+            selected = (previous < pad_cells) & (pad_cells <= cells)
+            previous = cells
+            seeds = np.zeros(world.shape, np.uint8)
+            seeds[rows[selected], cols[selected]] = 1
+            kernel = np.ones((2*cells+1, 2*cells+1), np.uint8)
+            occupied |= cv2.dilate(seeds, kernel).astype(bool)
+        return occupied
 
     def update(self, frame, epoch, revision):
         cancelled = self.cancelled
@@ -220,28 +285,37 @@ class _MapHistory:
         if cancelled is not None and cancelled():
             return None
         res = self.static.resolution
-        world, origin = self.static.world_window(frame.stamp)
+        bridges = (self.wheel_world.recent_wheel_bridges(epoch, frame.stamp-self.static.ttl, frame.stamp)
+                   if self.wheel_world is not None else ())
+        oldest_hit = np.full((self.static.side, self.static.side), np.inf) if bridges else None
+        world, origin = self.static.world_window(frame.stamp, oldest_hit=oldest_hit)
         if len(layers) > 1:
-            transient_world, _ = self.dynamic.world_window(frame.stamp)
+            transient_world, _ = self.dynamic.world_window(frame.stamp, oldest_hit=oldest_hit)
             world[transient_world==1] = 1
         depth, geom, mount = frame.edge_depth or (None, None, None)
         if self.fusion_timings is not None:
             started, cpu_started = time.perf_counter(), time.thread_time()
         samples = edges.points if edges is not None else None
-        edge_points = self.person_edges.update(frame.stamp, epoch, pose, samples, depth=depth, geom=geom, mount=mount)
+        edge_points, edge_times = self.person_edges.update(frame.stamp, epoch, pose, samples, depth=depth, geom=geom,
+                                                          mount=mount, with_stamps=True)
         if len(edge_points):
-            row, col = indices(edge_points, origin, res, world.shape)
+            row, col, inside = indices(edge_points, origin, res, world.shape, return_mask=True)
             world[row, col] = 1
+            if oldest_hit is not None:
+                np.minimum.at(oldest_hit, (row, col), edge_times[inside])
         if self.fusion_timings is not None:
             self.fusion_timings.update(person_edge_cells=0 if edges is None else len(edges.cells),
                                        person_edge_voxels=len(edge_points),
                                        person_edge_cleared_by_depth=self.person_edges.cleared_count,
                                        person_edge_wall_ms=(time.perf_counter()-started)*1000.,
                                        person_edge_thread_cpu_ms=(time.thread_time()-cpu_started)*1000.)
-        grid = _MeasuredGrid.from_cells(world == 1, res)
+        collision_cells = self._collision_cells(world, origin, pose, frame.stamp, epoch, bridges, oldest_hit)
+        grid = _MeasuredGrid.from_cells(collision_cells, res)
+        measured = (_MeasuredGrid.from_cells(world == 1, res)
+                    if bridges and np.any(collision_cells & (world != 1)) else None)
         world.setflags(write=False)
         return _Geometry(world, origin, res, grid, revision, frame.stamp,
-                         observed=frame.has_depth_returns)
+                         observed=frame.has_depth_returns, measured_grid=measured)
 
 
 def _to_point(start, xy, heading=None, *, reverse=False, align=.045, stop=.04):
@@ -270,6 +344,43 @@ def _to_point(start, xy, heading=None, *, reverse=False, align=.045, stop=.04):
 
 def _clear_prefix(geometry, start, segments):
     return _swept_prefix(geometry.safe, start, segments)
+
+
+def _camera_sight(goal, pose):
+    x, y = apply_planar(inverse_planar((pose.x, pose.y, pose.yaw)), goal.target_xy)
+    x -= goal.camera_xy[0]
+    y -= goal.camera_xy[1]
+    return abs(math.atan2(y, x)), math.hypot(x, y)
+
+
+def _unsupported_follow_turn(goal, start, legs):
+    """A turn away from the person needs a checked departure after the pivot."""
+    if not legs or legs[0].distance or goal is None or goal.mode != 'follow' or goal.target_xy is None:
+        return False
+    ahead, side = apply_planar(inverse_planar((start.x, start.y, start.yaw)), goal.station_xy)
+    if math.hypot(ahead, side) <= .08:
+        # At the desired station the heading is itself the objective. No
+        # departure is planned or required for this final alignment.
+        return False
+    before, _ = _camera_sight(goal, start)
+    after, _ = _camera_sight(goal, legs[0].advance(start))
+    if after <= before + 1.e-8:
+        return False
+    # Require continuous travel out of the turn beyond the same arrival
+    # tolerance used by _to_point. A 1 cm clipped edge or a turn back in
+    # place does not establish an exit. A rearward station may need reverse.
+    travel = 0.
+    for leg in legs[1:]:
+        if not leg.distance:
+            if travel or leg.angle * legs[0].angle <= 0.:
+                break
+        else:
+            if travel * leg.distance < 0.:
+                break
+            travel += leg.distance
+            if travel > .08 or (ahead < -.08 and travel < -.08):
+                return False
+    return True
 
 
 def _swept_prefix(safe, start, segments):
@@ -308,6 +419,24 @@ def _guide_grid(geometry):
     padded = np.pad(a, ((0, -rows%scale),(0, -cols%scale)), constant_values=False)
     free = padded.reshape(padded.shape[0]//scale,scale,padded.shape[1]//scale,scale).all(axis=(1,3))
     step = geometry.resolution*scale
+    contact = geometry.retained_contact
+    if contact is not None:
+        # Mark coarse cells overlapping the original, potentially rotated square.
+        # Final arc sweeps use the original square, even outside the history window.
+        x, y = contact.world_center
+        x -= geometry.origin[0]
+        y -= geometry.origin[1]
+        yaw = contact.frame.pose[2]
+        c, s = math.cos(yaw), math.sin(yaw)
+        half = contact.frame.resolution / 2.
+        extent = half * (abs(c) + abs(s))
+        col0, col1 = max(0, math.floor((x-extent)/step)), min(free.shape[1], math.ceil((x+extent)/step))
+        row0, row1 = max(0, math.floor((y-extent)/step)), min(free.shape[0], math.ceil((y+extent)/step))
+        if row0 < row1 and col0 < col1:
+            rows, cols = np.ogrid[row0:row1, col0:col1]
+            dx, dy = (cols+.5)*step-x, (rows+.5)*step-y
+            radius = half + step*(abs(c)+abs(s))*.5
+            free[row0:row1, col0:col1] &= ~((abs(c*dx+s*dy) < radius) & (abs(-s*dx+c*dy) < radius))
     distances = cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, 3)*step
     return free, distances, step
 
@@ -394,20 +523,13 @@ def _detour(geometry, start, xy, heading, guide_grid, interrupted):
 
 
 def _approach_before_side_turn(geometry, pose, goal, ideal_prefix, alternate, xy, heading):
-    """Keep the person in view on approach if the side station is still reachable afterwards."""
+    """Keep making progress toward the station if the checked bypass remains reachable."""
     if not ideal_prefix or ideal_prefix[0].distance <= .08 or len(alternate) < 2 or alternate[0].distance:
-        return alternate
-    def camera_error(at):
-        x, y = apply_planar(inverse_planar((at.x, at.y, at.yaw)), goal.target_xy)
-        return abs(math.atan2(y-goal.camera_xy[1], x-goal.camera_xy[0]))
-
-    error = camera_error(pose)
-    turned_error = camera_error(alternate[0].advance(pose))
-    if error >= math.pi/2. or turned_error <= error:
         return alternate
     lead = bounded_local_segment(ideal_prefix[0])
     join = lead.advance(pose)
-    if camera_error(join) >= turned_error or not geometry.safe(pose, lead):
+    if (math.dist((join.x, join.y), goal.station_xy) >= math.dist((pose.x, pose.y), goal.station_xy)
+            or not geometry.safe(pose, lead)):
         return alternate
     # Committing a clipped straight ahead of a wall can remove the room
     # needed to swing the vehicle's long front overhang. Verify the entire
@@ -429,12 +551,14 @@ def _heading_route(goal, pose, geometry):
 def _solve(goal, pose, geometry, visited, *, publish_prefix=None, interrupted=None,
            local_candidate=None):
     geometry = geometry.for_pose(pose)
-    if goal.mode == 'follow' and goal.evidence_kind == 'provisional_range':
+    if goal.mode == 'follow' and goal.evidence_kind in ('provisional_range', 'last_metric_course'):
         direct = _near_goal_legs(goal, pose)
         if not direct:
-            return (), 'provisional_station_reached', None
+            reason = ('last_course_unavailable' if goal.evidence_kind == 'last_metric_course'
+                      else 'provisional_station_reached')
+            return (), reason, None
         prefix, clear = _clear_prefix(geometry, pose, direct)
-        if not prefix:
+        if not prefix or _unsupported_follow_turn(goal, pose, prefix):
             return (), 'no_reachable_route', None
         return prefix, 'follow_station' if clear else 'measured_route_limit', None
     if goal.mode in ('search', 'align'):
@@ -457,7 +581,10 @@ def _solve(goal, pose, geometry, visited, *, publish_prefix=None, interrupted=No
         candidates.append((goal.station_xy, goal.heading))
         # The ideal station can be occupied. Nearby positions on the same
         # camera-to-person distance ring allow the car to keep facing the person.
-        if not geometry.safe(pose, Segment(0., 0.)):
+        footprint = Segment(0., 0.)
+        if not geometry.safe(pose, footprint):
+            if geometry.measured_grid is not None and geometry.measured_history().safe(pose, footprint):
+                return (), 'wheel_gap_local_review', None
             return (), 'measured_chassis_contact', None
         vx, vy = (g-t for g,t in zip(goal.station_xy,goal.target_xy))
         for delta in (.35,-.35,.7,-.7):
@@ -468,6 +595,9 @@ def _solve(goal, pose, geometry, visited, *, publish_prefix=None, interrupted=No
     # A different station on the same follow-distance ring may be reachable
     # directly. Check all those sweeps before spending time on a detour.
     ideal_prefix = ()
+    pivot_fallback = None
+    dx, dy = goal.station_xy[0]-pose.x, goal.station_xy[1]-pose.y
+    station_ahead = dx*math.cos(pose.yaw) + dy*math.sin(pose.yaw) > .08
     for index, (xy, heading) in enumerate(candidates):
         legs = _to_point(pose, xy, heading, reverse=goal.mode=='follow',
                          stop=.08 if goal.mode=='follow' else .12,
@@ -476,14 +606,29 @@ def _solve(goal, pose, geometry, visited, *, publish_prefix=None, interrupted=No
             clear = _path_clear(geometry, pose, legs)
         else:
             best, clear = _clear_prefix(geometry, pose, legs)
+            if _unsupported_follow_turn(goal, pose, best):
+                # Continue evaluating partial alternatives as well as full bypasses.
+                best = ()
         if index == 0:
             ideal_prefix = best
         if clear:
+            if _unsupported_follow_turn(goal, pose, legs):
+                continue
             if index and goal.mode == 'follow':
                 legs = _approach_before_side_turn(geometry, pose, goal, ideal_prefix, legs, xy, heading)
+                if station_ahead and legs and not legs[0].distance:
+                    if pivot_fallback is None:
+                        pivot_fallback = legs
+                    continue
+                if pivot_fallback is not None and legs:
+                    end = legs[0].advance(pose)
+                    if legs[0].distance < 0. or dx*(end.x-pose.x) + dy*(end.y-pose.y) <= 0.:
+                        continue
             reason = ('following_distance' if not legs and goal.mode=='follow' else
                       'observation_position' if goal.mode=='explore' else 'follow_station')
             return legs, reason, xy if goal.mode=='explore' else None
+    if pivot_fallback is not None:
+        return pivot_fallback, 'follow_station', None
     # A local curve is an optional first edge in the global search. Check it
     # in this map, then connect all the way to a station before accepting it.
     # A missing or blocked hint leaves the ordinary detour search available.
@@ -494,7 +639,7 @@ def _solve(goal, pose, geometry, visited, *, publish_prefix=None, interrupted=No
         join = local_candidate.advance(pose)
         for xy, heading in candidates:
             tail = _to_point(join, xy, heading, reverse=True, stop=.08, align=.08)
-            if _path_clear(geometry, join, tail):
+            if not _unsupported_follow_turn(goal, pose, (local_candidate, *tail)) and _path_clear(geometry, join, tail):
                 return (local_candidate, *tail), 'follow_station', None
     fallback = best, 'measured_route_limit' if best else 'no_reachable_route', None
     if best and publish_prefix is not None:
@@ -508,7 +653,7 @@ def _solve(goal, pose, geometry, visited, *, publish_prefix=None, interrupted=No
         if guide_grid is None:
             guide_grid = _guide_grid(geometry)
         detour = _detour(geometry, pose, xy, heading, guide_grid, interrupted)
-        if detour and not interrupted():
+        if detour and not _unsupported_follow_turn(goal, pose, detour) and not interrupted():
             return detour, 'obstacle_detour', xy if goal.mode=='explore' else None
     return fallback
 
@@ -541,6 +686,7 @@ class _Answer:
     preliminary: bool = False
     checked_windows: tuple = ()
     view_contact: NearContact | None = None
+    ready_at: float | None = None
 
 
 def _same_destination(old, new, pose):
@@ -594,20 +740,15 @@ def _supports_station_arc(route, goal, pose):
     sign = math.copysign(1., arc.distance)
     if sign * along <= 0. or abs(lateral) > route.clearance_m:
         return False
-    def sight(at):
-        x, y = apply_planar(inverse_planar((at.x, at.y, at.yaw)), goal.target_xy)
-        x -= goal.camera_xy[0]
-        y -= goal.camera_xy[1]
-        return abs(math.atan2(y, x)), math.hypot(x, y)
     # Fresh metric geometry gives both the camera bearing and desired range.
     # The validated curve must bring the range towards its setpoint and keep
     # the person facing the camera, including on a reversing curve.
-    bearing, distance = sight(pose)
+    bearing, distance = _camera_sight(goal, pose)
     if bearing >= math.pi / 2.:
         return False
-    middle_bearing, middle_distance = sight(arc.advance(join, .5))
-    end_bearing, end_distance = sight(end)
-    _, desired_distance = sight(Pose(*goal.station_xy, goal.heading))
+    middle_bearing, middle_distance = _camera_sight(goal, arc.advance(join, .5))
+    end_bearing, end_distance = _camera_sight(goal, end)
+    _, desired_distance = _camera_sight(goal, Pose(*goal.station_xy, goal.heading))
     return (max(middle_bearing, end_bearing) <= max(bearing, .08)
             and sign * (distance - middle_distance) > 0.
             and sign * (middle_distance - end_distance) > 0.
@@ -639,6 +780,18 @@ def _supports_remaining_route(route, goal, pose):
         axle = (pose.x, pose.y)
         if math.dist(axle, goal.station_xy) <= .08 < math.dist(axle, source.station_xy):
             return False
+        if (route.reason == 'global_first_leg' and len(route.segments) == 1
+                and route.segments[0].distance > NEAR_LOOKAHEAD_M+1.e-8):
+            # Even a small inward goal update can move the station behind
+            # the old endpoint. Only renew travel still serving the new goal.
+            if goal.evidence_kind != 'metric' or goal.target_xy is None:
+                return False
+            rest = route_remainder(route, pose)
+            if not rest or not rest[1]:
+                return False
+            join, (remaining,) = rest
+            desired = _near_goal_legs(goal, join)
+            return bool(desired and _serves_first_edge(remaining, desired[0], route.clearance_m))
         if (math.dist(axle, goal.station_xy) <= .08 and abs(_wrapped(goal.heading-pose.yaw)) <= .08
                 < abs(_wrapped(source.heading-pose.yaw))):
             return False
@@ -663,6 +816,10 @@ def _supports_remaining_route(route, goal, pose):
 def _near_goal_legs(goal, pose):
     if goal.mode == "follow":
         legs = _to_point(pose, goal.station_xy, goal.heading, reverse=True, stop=.08, align=.08)
+        if goal.evidence_kind == 'last_metric_course':
+            # Carry the confirmed approach; a delayed replan must not initiate
+            # a pivot or reverse to recover an already passed station.
+            return legs[:1] if legs and legs[0].distance > 0. else ()
         if goal.evidence_kind == 'provisional_range' and legs:
             return (bounded_local_segment(legs[0]),)
         return legs
@@ -671,6 +828,31 @@ def _near_goal_legs(goal, pose):
         return (Segment(0., turn),) if abs(turn) > .045 else ()
     # Exploration requires the global solver to select a reachable observation station.
     return ()
+
+
+def _check_station_prefix(goal, progress, start, desired, frame, history, now, *,
+                          clearance, retained_contact, sources, allow_extension):
+    # Developing an approach from a confirmed position requires an actual
+    # depth raster. Preserve the short edge for bearing-only, reverse, gap
+    # recovery, and legacy grid-only sources without capture provenance.
+    if (allow_extension and goal is not None and goal.mode == 'follow'
+            and goal.evidence_kind == 'metric' and goal.target_xy is not None
+            and now < goal.valid_until and frame.source_depth_valid is True and history is not None
+            and desired.distance > NEAR_LOOKAHEAD_M):
+        length = bounded_local_segment(desired, METRIC_APPROACH_LOOKAHEAD_M).distance
+        # At most two longer sweeps. A far wall can shorten this offer while
+        # the original checked entry remains available to the publisher.
+        for limit in (length, length*.5):
+            if limit <= NEAR_LOOKAHEAD_M+1.e-8:
+                break
+            edge, reason, hit = check_current_leg(
+                progress, start, desired, frame, history, now, max_distance=limit,
+                clearance=clearance, retained_contact=retained_contact, sources=sources)
+            if edge is not None or reason not in ('near_route_obstructed', 'retained_route_obstructed',
+                                                  'near_sweep_outside_map', 'near_extension_unobserved'):
+                return edge, reason, hit
+    return check_current_leg(progress, start, desired, frame, history, now, clearance=clearance,
+                             retained_contact=retained_contact, sources=sources)
 
 
 def _same_curve_prefix(prefix, desired):
@@ -703,6 +885,49 @@ def _serves_first_edge(checked, desired, clearance):
     return error <= min(.04, clearance)
 
 
+def _trim_for_new_station(edge, desired, previous, current, clearance):
+    """Retain only the part of a checked forward curve that still serves a new station."""
+    if (not desired or min(edge.distance, desired[0].distance) <= 0.
+            or previous is None or current is None or previous.identity != current.identity
+            or previous.mode != 'follow' or current.mode != 'follow'
+            or previous.evidence_kind != 'metric' or current.evidence_kind != 'metric'
+            or current.evidence_at <= previous.evidence_at):
+        return None
+    length = desired[0].distance
+    if length < edge.distance:
+        prefix = Segment(length, edge.angle * (length / edge.distance))
+        if _serves_first_edge(prefix, desired[0], clearance):
+            return prefix
+    elif _serves_first_edge(edge, desired[0], clearance):
+        return None
+    # The two stations can agree near the axle while their distant ends
+    # diverge. The publisher rechecks this finite prefix and the current brakes.
+    prefix = bounded_local_segment(edge)
+    if prefix.distance < edge.distance and _serves_first_edge(prefix, desired[0], clearance):
+        return prefix
+    return None
+
+
+def _supports_moving_remainder(route, goal, pose):
+    if _supports_remaining_route(route, goal, pose):
+        return True
+    # A 30 cm first leg normally ends well before either station. Compare the
+    # part being driven against the new approach, even if the person walked farther.
+    source = route.source_goal
+    if (source is None or route.reason != 'global_first_leg' or len(route.segments) != 1
+            or source.mode != 'follow' or goal.mode != 'follow' or source.identity != goal.identity
+            or source.evidence_kind != 'metric' or goal.evidence_kind != 'metric'
+            or goal.evidence_at <= source.evidence_at or goal.target_xy is None
+            or not route.segments[0].distance):
+        return False
+    rest = route_remainder(route, pose)
+    if not rest or not rest[1]:
+        return False
+    join, (arc,) = rest
+    desired = _near_goal_legs(goal, join)
+    return bool(desired and _serves_first_edge(arc, desired[0], route.clearance_m))
+
+
 def _can_join_after_stop(previous, goal, path, motion, now):
     """A confirmed STOP can leave measured motion along a newly checked follow arc."""
     if motion.acknowledged_motion != (0., 0., 0.):
@@ -724,7 +949,7 @@ def _can_join_after_stop(previous, goal, path, motion, now):
     return bool(arc.distance and _serves_first_edge(arc, rest[1][0], path.clearance_m))
 
 
-def _overlaps_follow_arc(route, goal, remaining, motion, candidate):
+def _overlaps_follow_arc(route, goal, remaining, motion, candidate, *, cover_remaining=False):
     """Compare the shared part of two translational paths at the measured axle."""
     leg = candidate.segment
     if (route.mode != 'follow' or goal.mode != 'follow' or not leg.distance
@@ -735,40 +960,63 @@ def _overlaps_follow_arc(route, goal, remaining, motion, candidate):
     if error > clearance or segment_reached(leg, fraction):
         return False
     upcoming = Segment(leg.distance*(1.-fraction), leg.angle*(1.-fraction))
+    if cover_remaining and abs(upcoming.distance) + 1.e-8 < abs(remaining.distance):
+        return False
     short, long = sorted((remaining, upcoming), key=lambda arc: abs(arc.distance))
     return _serves_first_edge(short, long, clearance)
 
 
+def _renewable_follow_arc(route):
+    """One unrestricted world-space arc whose entire remainder can be checked on a new scan."""
+    return (route is not None and route.mode == 'follow' and len(route.segments) == 1
+            and bool(route.segments[0].distance) and route.revision != route.restriction_revision
+            and (route.reason == 'global_first_leg'
+                 or (route.reason == 'follow_station' and route.source_goal is not None
+                     and route.source_goal.evidence_kind == 'metric')))
+
+
 def _keeps_rolling_prefix(current, remaining, until, path, goal, motion, now):
-    """Keep usable travel on a compatible follow arc when a later offer would brake now."""
+    """Keep usable travel when a compatible follow offer loses execution time."""
     if (current.mode != 'follow' or current.reason not in ('global_first_leg', 'follow_station')
             or current.revision == current.restriction_revision or path.mode != 'follow'
             or path.reason != 'follow_station' or path.valid_until >= until or not remaining.distance
+            or path.clearance_m < current.clearance_m
             or (path.speed_limit_rpm is not None and
                 (current.speed_limit_rpm is None or path.speed_limit_rpm < current.speed_limit_rpm))
             or motion is None or motion.acknowledged_motion is None or motion.braking_rpm_s <= 0.
             or not _supports_remaining_route(current, goal, motion.pose)):
         return False
+    same_map_arcs = (current.reason == 'follow_station' and current.map_revision == path.map_revision
+                     and len(current.segments) == len(path.segments) == 1)
     peak = max(motion.peak_rpm, motion.acknowledged_motion[2])
-    # Lease-limited wheel speed is deceleration times the time left after reaction.
     duration = path.valid_until - now
     brake_time = BRAKE_REACTION_S + peak / motion.braking_rpm_s
-    if not 0. < duration < brake_time or until - now <= BRAKE_REACTION_S:
+    if duration <= 0. or until - now <= BRAKE_REACTION_S or (not same_map_arcs and duration >= brake_time):
         return False
-    # Both routes may already need to slow down. Dropping another control
-    # period of usable braking time still makes a difference at the wheels.
     if until - path.valid_until < CONTROL_PERIOD_S:
         return False
     full = route_remainder(path, motion.pose)
-    if (not full or not full[1] or not wheels_support_direction(motion, remaining)
-            or not _serves_first_edge(remaining, full[1][0], min(current.clearance_m, path.clearance_m))):
+    if not full or not full[1] or not wheels_support_direction(motion, remaining):
         return False
-    # The longer route still helps if this prefix will exhaust its travel
-    # before that route expires. Account for the faster measured or ACKed pair.
+    offered = full[1][0]
+    clearance = min(current.clearance_m, path.clearance_m)
     horizon = duration + brake_time
     speed = max(abs(motion.velocity), abs(motion.acknowledged_motion[0]))
+    if same_map_arcs:
+        # Full arcs generated from different axle poses can reach the same
+        # station with slightly different lengths and curvatures. Compare the
+        # course the wheels can use during the retained lease. Respect a nearer
+        # endpoint beyond the follower's normal segment-completion tolerance.
+        portion = offered.distance / remaining.distance
+        if portion <= 0. or (portion < 1. and not segment_reached(remaining, portion)):
+            return False
+        travel = max(abs(bounded_local_segment(remaining).distance), speed * (until - now + brake_time))
+        distance = math.copysign(min(travel, abs(remaining.distance), abs(offered.distance)), remaining.distance)
+        overlap = Segment(distance, remaining.angle * distance / remaining.distance)
+        return (speed * horizon < abs(remaining.distance)
+                and _serves_first_edge(overlap, offered, clearance))
     yaw_rate = max(abs(motion.yaw_rate), abs(motion.acknowledged_motion[1]))
-    return (speed*horizon < abs(remaining.distance)
+    return (_serves_first_edge(remaining, offered, clearance) and speed*horizon < abs(remaining.distance)
             and (not remaining.angle or yaw_rate*horizon < abs(remaining.angle)))
 
 
@@ -780,6 +1028,50 @@ class _NearReview:
     start: Pose
     legs: tuple
     deadline: float
+
+
+@dataclass(frozen=True)
+class _MovingReview:
+    route: GlobalRoute
+    valid_until: float
+    fraction: float
+    contact: NearContact | None
+
+
+@dataclass(frozen=True)
+class _StraightReview:
+    route: GlobalRoute
+    frame: RouteMap
+    geometry: _Geometry
+    fraction: float
+    start: Pose
+    segment: Segment
+    bounds: tuple
+    sweep: SweptCellProof
+
+    @staticmethod
+    def possible_extension(old, offer):
+        return (offer is not None and offer.reason == 'follow_station' and offer.mode == 'follow'
+                and offer.speed_limit_rpm is None and old.goal_generation == offer.goal_generation
+                and old.target_session == offer.target_session and (old.session_id, old.epoch) == (offer.session_id, offer.epoch)
+                and offer.restriction_revision <= old.revision and offer.clearance_m == old.clearance_m
+                and len(old.segments) == len(offer.segments) == 1 and offer.segments[0].distance > 0.
+                and abs(old.segments[0].angle) <= 1.e-8 and abs(offer.segments[0].angle) <= 1.e-8)
+
+    def covers_extension(self, offer, pose, stop_distance):
+        old = self.route
+        if not self.possible_extension(old, offer):
+            return False
+        before = route_leg_remainder(old, pose, 0, self.fraction)
+        after = route_leg_remainder(offer, pose, 0, 0.)
+        if before is None or after is None:
+            return False
+        p, a, _ = before
+        q, b, _ = after
+        # The extension is not part of the measured certificate. The complete
+        # stopping envelope must still fit entirely on its old, collinear side.
+        return (stop_distance < a.distance <= b.distance+1.e-7 and math.hypot(p.x-q.x,p.y-q.y) < 1.e-7
+                and abs(_wrapped(p.yaw-q.yaw)) < 1.e-7)
 
 
 @dataclass(frozen=True)
@@ -833,14 +1125,40 @@ class _LocalCandidate:
         return Segment(self.segment.distance * left, self.segment.angle * left)
 
 
+class _FirstLegTiming:
+    """Non-overlapping wall times for one attempt, including repeated reviews."""
+    def __init__(self):
+        self.start = self.last = time.perf_counter()
+        self.cpu = time.thread_time()
+        self.passes = 0
+        self.max_views = 0
+        self.stages = {}
+
+    def mark(self, stage):
+        now = time.perf_counter()
+        self.stages[stage] = self.stages.get(stage, 0.) + (now-self.last)*1000.
+        self.last = now
+
+    def fields(self):
+        self.mark('finalize_ms')
+        elapsed = self.last - self.start
+        if elapsed < CONTROL_PERIOD_S:
+            return {}
+        return {'attempt_timing': dict(self.stages, wall_ms=elapsed*1000.,
+                                       thread_cpu_ms=(time.thread_time()-self.cpu)*1000.,
+                                       review_passes=self.passes, max_views=self.max_views)}
+
+
 class UnifiedRoutePlanner:
     """Bounded map and solver mailboxes. Map restrictions outrank pending solves."""
-    def __init__(self, on_route=None, *, clock=time.monotonic, trace=None):
+    def __init__(self, on_route=None, *, clock=time.monotonic, trace=None, wheel_world=None):
+        self._wheel_world = wheel_world
         self.clock, self.on_route, self.trace = clock, on_route, trace
         self._cv = threading.Condition()
         self._motion_exchange = threading.Lock()
         self._near_ready = threading.Event()
         self._near_waiting_wheels = None
+        self._edge_waiting_wheels = None
         self._global_replan = self._motion_review = self._raw_request = self._goal_generation = 0
         self._raw_frame = None
         self._delivery_horizon = DETOUR_BUDGET_S + .05
@@ -858,10 +1176,15 @@ class UnifiedRoutePlanner:
         self._map_started_at = -math.inf
         self._map_building = False
         self._near_map = self._local_candidate = self._motion = None
+        self._awaiting_first_leg_depth = None
         self._last_goal_input = self._withdrawal = self._obstruction = None
         self._route_evidence = {}
         self._review_job = self._review_result = None
-        self._near_verified = None
+        self._near_verified = self._moving_review = None
+        self.straight_cruise_enabled = False
+        self._straight_review = None
+        self._cruise_floor_frames = ()
+        self._last_cruise_log_at = -math.inf
         self._near_received_at = None
         self._recent_near = deque()
         self._recent_raw = deque()
@@ -877,6 +1200,35 @@ class UnifiedRoutePlanner:
         if self.trace is not None:
             self.trace("attue_route_map", phase=phase, cap=frame.cap, epoch=epoch,
                        map_revision=revision, exposure=frame.stamp, t=self.clock(), **fields)
+
+    def _set_near_contact(self, contact, reason, evidence=None):
+        """Under _cv, replace the retained measurement and wake the route publisher."""
+        previous = self._near_contact
+        if contact is previous or (contact is not None and previous is not None
+                                   and contact.frame is previous.frame and contact.row == previous.row
+                                   and contact.column == previous.column and contact.expires_at == previous.expires_at):
+            return previous
+        self._near_contact = contact
+        if contact is None and self._obstruction is not None and self._obstruction[1] is previous:
+            self._obstruction = None
+        self._global_replan += 1
+        self._cv.notify_all()
+        if self.trace is not None:
+            now = self.clock()
+            if contact is None:
+                phase = "expired" if now >= previous.expires_at else "cleared"
+                subject = previous
+            else:
+                phase = "retained" if previous is None else "replaced"
+                subject = contact
+            prior = previous.trace_fields() if phase == "replaced" else None
+            if prior is not None:
+                prior["end_reason"] = "retention_elapsed" if now >= previous.expires_at else "superseded"
+            self.trace("attue_near_contact", phase=phase, t=now, epoch=self._physical_epoch,
+                       reason="retention_elapsed" if phase == "expired" else reason, **subject.trace_fields(),
+                       previous=prior, evidence_cap=evidence.cap if evidence is not None else None,
+                       evidence_exposure=evidence.stamp if evidence is not None else None)
+        return contact
 
     def _trace_plan(self, phase, data, geometry=None, **fields):
         if self.trace is not None:
@@ -925,18 +1277,21 @@ class UnifiedRoutePlanner:
         if self._physical_epoch is not None and epoch < self._physical_epoch:
             return False
         if epoch != self._physical_epoch:
+            self._set_near_contact(None, "coordinate_epoch_changed")
             self._physical_epoch = epoch
             self._maps.clear()
             self._geometry = None
             self._map_stamp = -math.inf
             self._map_started_at = -math.inf
             self._raw_frame = self._near_map = self._local_candidate = self._obstruction = None
+            self._awaiting_first_leg_depth = None
             self._route_evidence = {}
-            self._near_verified = None
+            self._near_verified = self._moving_review = None
             self._review_job = self._review_result = None
             self._recent_near.clear()
             self._recent_raw.clear()
-            self._near_contact = None
+            self._straight_review = None
+            self._cruise_floor_frames = ()
             self._cv.notify_all()
         return True
 
@@ -953,8 +1308,9 @@ class UnifiedRoutePlanner:
         self._review_job = self._review_result = None
         self._key = self._latest = self._input = self._job = self._answer = None
         self._route_evidence = {}
-        self._near_verified = None
+        self._near_verified = self._moving_review = None
         self._local_candidate = self._last_goal_input = None
+        self._awaiting_first_leg_depth = None
         self._goal_generation += 1
         self._withdrawal = self._obstruction = None
         self._generation += 1
@@ -1026,6 +1382,7 @@ class UnifiedRoutePlanner:
                     self._recent_raw.append(self._raw_frame)
                 while self._recent_raw and self._recent_raw[0].stamp <= route_map.stamp - MAP_VALID_S:
                     self._recent_raw.popleft()
+                self._check_cruise_observation(publication_map)
                 self._raw_frame = publication_map
                 self._raw_request += 1
                 self._cv.notify_all()
@@ -1073,6 +1430,15 @@ class UnifiedRoutePlanner:
                     self._recent_near.append(self._near_map)
                 while self._recent_near and self._recent_near[0].stamp <= frame.stamp - MAP_VALID_S:
                     self._recent_near.popleft()
+                self._check_cruise_observation(frame)
+                if self.straight_cruise_enabled:
+                    past = self._cruise_floor_frames
+                    if (not past or math.dist(past[-1].pose[:2], frame.pose[:2]) >= .15
+                            or abs(_wrapped(past[-1].pose[2]-frame.pose[2])) >= .15
+                            or frame.stamp-past[-1].stamp >= 1.):
+                        # Keep only registered measured rasters, at most 24 spatial samples.
+                        sample = replace(frame, edge_depth=None, person_edges=None)
+                        self._cruise_floor_frames = (*past[-23:], sample)
                 self._near_map = frame
                 self._near_received_at = self.clock()
                 if self._can_review_stopped(self._latest, self._input, self._near_received_at):
@@ -1092,6 +1458,7 @@ class UnifiedRoutePlanner:
             self._withdrawn_at = self.clock()
             self._input, self._job, self._answer, self._key = data, None, None, None
             self._last_goal_input = self._local_candidate = None
+            self._awaiting_first_leg_depth = None
             self._review_job = self._review_result = None
             self._withdrawal = (data, reason)
             self._near_ready.set()
@@ -1101,20 +1468,38 @@ class UnifiedRoutePlanner:
 
     def _publish(self, data, legs, start, reason, deadline, map_rev, *, restrict=False,
                  clearance=ROUTE_CLEARANCE_M, speed_limit=None, basis=None, remainder_of=None, environment_until=None,
-                 checked_motion=_NO_MOTION_CHECK):
+                 checked_motion=_NO_MOTION_CHECK, pose_reference_at=None):
         revision = self._revision + 1
         fence = revision if restrict else self._fence
         prior, goal = self._latest, basis.source_goal if basis else data.goal
+        if _unsupported_follow_turn(data.goal, start, legs):
+            # A newer measured obstacle can remove the exit from a previously
+            # complete bypass. Retire the blocked route; a delayed proposal
+            # without its exit has no authority to replace a viable route.
+            self._trace_plan('follow_turn_rejected', data, self._geometry,
+                             reason='turn_has_no_checked_departure', restriction=restrict)
+            if not restrict:
+                return False
+            legs, reason = (), 'near_route_obstructed'
         if basis is not None:
             remainder_of = basis
         goal_generation = basis.goal_generation if basis else data.goal_generation
         cap = getattr(goal, 'cap', getattr(prior, 'source_cap', 0))
         stamp = getattr(goal, 'evidence_at', getattr(prior, 'source_stamp', 0.))
+        # Reissuing a suffix cannot promote its original spatial observations
+        # to the current wheel frame. A new route uses its actual goal and scan.
+        references = [stamp, getattr(goal, 'seen_at', stamp)]
+        if pose_reference_at is not None:
+            references.append(pose_reference_at)
+        if remainder_of is not None:
+            anchor = remainder_of.pose_reference_at
+            references.append(remainder_of.source_stamp if anchor is None else anchor)
         identity = getattr(goal, 'identity', None)
         target_session = identity[0] if isinstance(identity,tuple) else getattr(prior,'target_session',0)
         route = GlobalRoute(*data.scope,revision,map_rev,start,legs,deadline,
                             getattr(goal,'mode','hold'),reason,fence,cap,stamp,target_session,
-                            clearance,speed_limit, source_goal=goal, goal_generation=goal_generation)
+                            clearance,speed_limit, source_goal=goal, goal_generation=goal_generation,
+                            pose_reference_at=min(references))
         observed = self._motion
         if (checked_motion is not _NO_MOTION_CHECK
                 and not _same_motion(checked_motion, self._publication_motion(data, self.clock()))):
@@ -1129,7 +1514,7 @@ class UnifiedRoutePlanner:
             self._revision, self._fence, self._latest = revision, fence, route
         self._offered = [r for r in self._offered if
                          r.revision >= max(self._executing,self._fence) and
-                         self.execution_deadline(r) > self.clock()]
+                         self.moving_deadline(r) > self.clock()]
         self._route_evidence = {r.revision: self._route_evidence[r.revision] for r in self._offered
                                 if r.revision in self._route_evidence}
         if legs:
@@ -1160,6 +1545,107 @@ class UnifiedRoutePlanner:
             return -math.inf
         return self._route_evidence.get(route.revision, (0., route.valid_until))[1]
 
+    def moving_deadline(self, route):
+        """An accepted route can finish its checked remainder while the next plan is pending."""
+        admitted = self.execution_deadline(route)
+        review = self._moving_review
+        if admitted == -math.inf or review is None or review.route is not route:
+            return admitted
+        motion, data = self._motion, self._input
+        if (review.valid_until <= admitted or motion is None or motion.route is not route
+                or motion.fraction + 1.e-5 < review.fraction
+                or self._executing != route.revision or not motion.acknowledged_motion
+                or not motion.acknowledged_motion[2] or self._near_contact is not review.contact
+                or data is None or data.goal is None or data.goal_generation != route.goal_generation
+                or not _supports_moving_remainder(route, data.goal, motion.pose)):
+            return admitted
+        return max(admitted, min(review.valid_until, data.goal.valid_until))
+
+    def _record_moving_review(self, route, until, fraction):
+        # A delayed review from an older capture cannot shorten a later one.
+        prior = self._moving_review
+        if (prior is None or prior.route is not route or prior.contact is not self._near_contact
+                or until >= prior.valid_until):
+            self._moving_review = _MovingReview(route, until, fraction, self._near_contact)
+
+    def straight_cruise_deadline(self, route, now, pose, acknowledged, stop_distance):
+        """Read a full, observed forward corridor. The wheel writer never reads grid cells."""
+        review, motion, data = self._straight_review, self._motion, self._input
+        latest = self._latest
+        if (review is None or acknowledged is None or latest is None or not latest.segments
+                or self._near_contact is not None or self._executing != acknowledged.revision
+                or motion is None or motion.route is not acknowledged or not 0. <= now-motion.feedback_at <= .15
+                or route_leg_remainder(review.route, pose, 0, review.fraction) is None
+                or not motion.acknowledged_motion or motion.acknowledged_motion[0] <= 0.
+                or data is None or data.goal is None or data.goal.mode != 'follow'
+                or data.goal.evidence_kind != 'metric' or data.goal_generation != route.goal_generation
+                or not _supports_remaining_route(route, data.goal, motion.pose)):
+            return -math.inf
+        until = min(self.execution_deadline(route), self.execution_deadline(review.route), data.goal.valid_until,
+                    review.frame.stamp+NEAR_DEPTH_MAX_AGE_S, review.geometry.stamp+MAP_VALID_S)
+        if route is not review.route or latest is not review.route or acknowledged is not review.route:
+            for candidate in (acknowledged, route, latest):
+                if candidate is not review.route and not review.covers_extension(candidate, pose, stop_distance):
+                    return -math.inf
+            until = min(until, review.route.valid_until, latest.valid_until)
+        return until
+
+    def _check_cruise_observation(self, frame):
+        review = self._straight_review
+        if (review is not None and (self.clock() >= review.frame.stamp+NEAR_DEPTH_MAX_AGE_S
+                                    or not clear_outside_sweeps(frame, review.bounds, 16384, review.sweep))):
+            self._straight_review = None
+
+    def _review_straight_cruise(self, route, frame, raw, geometry, motion, goal, now, views=()):
+        return self._assess_straight_cruise(route, frame, raw, geometry, motion, goal, now, views)[0]
+
+    def _assess_straight_cruise(self, route, frame, raw, geometry, motion, goal, now, views, *, cancelled=None):
+        """Use the existing sweeps once and keep the limiting observation for the field log."""
+        if (route is None or route.mode != 'follow' or route.reason != 'follow_station'
+                or len(route.segments) != 1 or route.speed_limit_rpm is not None
+                or motion.segment != 0 or route.segments[0].distance <= 0. or abs(route.segments[0].angle) > .08):
+            return None, 'route_geometry_or_speed_limit'
+        if geometry is None or now >= geometry.stamp+MAP_VALID_S:
+            return None, 'history_unavailable'
+        if goal is None or goal.mode != 'follow' or goal.evidence_kind != 'metric' or now >= goal.valid_until:
+            return None, 'metric_goal_unavailable'
+        if (not 0. <= now-motion.feedback_at <= .15 or not motion.acknowledged_motion
+                or motion.acknowledged_motion[0] <= 0.):
+            return None, 'wheel_feedback_or_forward_ack'
+        if not _supports_remaining_route(route, goal, motion.pose):
+            return None, 'route_no_longer_matches_goal'
+        remainder = route_leg_remainder(route, motion.pose, 0, motion.fraction)
+        if not remainder:
+            return None, 'axle_outside_route'
+        start, arc, fraction = remainder
+        sweeps = [(start, arc)]
+        # Every supporting floor exposure must survive the new certificate's
+        # full lifetime. A wheel gap excludes earlier registrations.
+        floor_frames = tuple(old for old in self._cruise_floor_frames
+                             if frame.stamp+NEAR_DEPTH_MAX_AGE_S-STATIC_CONTACT_S <= old.stamp < frame.stamp
+                             and old.resolution == frame.resolution
+                             and (self._wheel_world is None or not self._wheel_world.gap_pose_error(
+                                 route.epoch, old.stamp, frame.stamp)))
+        if not geometry.safe(start, arc):
+            return None, 'history_sweep_blocked'
+        if not raw_supports_rolling_sweeps(frame, sweeps, route.clearance_m,
+                                           require_measured_free=True, floor_frames=floor_frames,
+                                           cancelled=cancelled):
+            if cancelled is not None and cancelled():
+                return None, 'cruise_inputs_superseded'
+            return None, 'depth_corridor_unproved'
+        if (raw is not None and raw.stamp > frame.stamp
+                and not raw_supports_rolling_sweeps(raw, sweeps, route.clearance_m)):
+            return None, 'newer_raster_sweep_unproved'
+        bounds = sweep_world_bounds(sweeps, route.clearance_m)
+        sweep = SweptCellProof(sweeps, route.clearance_m)
+        # In particular, a recent near-only hit in a present depth hole may
+        # not have reached fused history yet. Its original lifetime still applies.
+        if any(view is not frame and now < expires and not clear_outside_sweeps(view, bounds, 16384, sweep)
+               for view, expires in views):
+            return None, 'retained_obstacle'
+        return _StraightReview(route, frame, geometry, fraction, start, arc, bounds, sweep), 'reviewed'
+
     def feedback_resume_deadline(self, route, pose, now):
         """Read the current goal and path authority without waiting for the map worker."""
         data = self._input
@@ -1173,7 +1659,7 @@ class UnifiedRoutePlanner:
             return -math.inf
         return min(data.goal.valid_until, self.execution_deadline(route))
 
-    def _refresh_evidence(self, route, *, environment_until=None):
+    def _refresh_evidence(self, route, *, environment_until=None, checked_motion=None, held_route=None):
         prior = self._route_evidence.get(route.revision)
         data = self._last_goal_input
         if (prior is None or self.clock() >= prior[1] or route.revision < self._fence
@@ -1184,9 +1670,25 @@ class UnifiedRoutePlanner:
             return
         depth_deadline = prior[0] if environment_until is None else max(prior[0], environment_until)
         deadline = prior[1]
-        if _supports_remaining_route(route, data.goal, data.pose):
+        pose = data.pose if checked_motion is None else checked_motion.pose
+        if _supports_remaining_route(route, data.goal, pose):
             deadline = max(deadline, min(depth_deadline, data.goal.valid_until))
-        self._route_evidence[route.revision] = (depth_deadline, deadline)
+        if checked_motion is None:
+            self._route_evidence[route.revision] = (depth_deadline, deadline)
+        else:
+            with self._motion_exchange:
+                at = self.clock()
+                motion = self._publication_motion(data, at, held_route)
+                if (at >= prior[1] or route.revision <= self._completed_revision
+                        or motion is None or motion.route is not route or not _same_motion(checked_motion, motion)):
+                    return
+                # A fresh measurement and a moving ACK on this exact arc need
+                # no new wheel write to extend its evidence. Keep the full
+                # reaction and stop time of the faster measured/commanded wheel.
+                rolling = (held_route is None and motion.peak_rpm > 0. and motion.acknowledged_motion is not None
+                           and motion.acknowledged_motion[2] > 0.)
+                if deadline-at > continuation_reserve(motion, reserve_write=not rolling):
+                    self._route_evidence[route.revision] = (depth_deadline, deadline)
 
     def executing(self, revision):
         """Only acknowledged paired motion can retire earlier alternative paths."""
@@ -1216,18 +1718,94 @@ class UnifiedRoutePlanner:
                     windows[id(frame)] = (frame, frame.stamp+lifetime)
         return tuple(windows.values())
 
-    def _publication_motion(self, data, now):
+    def _publication_motion(self, data, now, held_route=None):
         motion = self._motion
-        if motion is not None and 0. <= now-motion.feedback_at <= .15:
+        if motion is not None:
             active = motion.route
             scope = motion.scope or ((active.session_id, active.epoch) if active else None)
             if scope == data.scope:
-                return motion
+                age = now - motion.feedback_at
+                if 0. <= age <= .15:
+                    return motion
+                # Only extend evidence on the same physically acknowledged edge.
+                # A new route or wheel pair must still have current measurements.
+                if (held_route is not None and active is held_route and .15 < age < LATE_FEEDBACK_HOLD_S
+                        and motion.acknowledged_motion is not None and motion.acknowledged_motion[2] > 0.
+                        and motion.execution_budget is not None
+                        and motion.execution_budget.seconds_to_brake > LATE_FEEDBACK_HOLD_S
+                        and wheels_support_direction(motion, held_route.segments[0])):
+                    return motion
         return None
+
+    def _route_within_wheel_margin(self, route, pose):
+        if self._wheel_world is None:
+            return True
+        reference = route.pose_reference_at if route.pose_reference_at is not None else route.source_stamp
+        error = self._wheel_world.gap_pose_error(route.epoch, reference)
+        if not error:
+            return True
+        return error < route.clearance_m and self._joinable(route.start, route.segments, pose,
+                                                          route.clearance_m-error)
+
+    def _edge_checked_since_gap(self, route):
+        return (route.reason == 'global_first_leg' and route.pose_reference_at is not None
+                and self._wheel_world is not None and self._wheel_world.epoch == route.epoch
+                and not self._wheel_world.recent_wheel_bridges(route.epoch, route.pose_reference_at))
+
+    def _post_gap_edge(self, epoch, frame, now, motion, rest, clearance):
+        """Verify the bounded edge and measured/acknowledged braking in one post-gap exposure."""
+        if (self._wheel_world is None or motion is None or motion.acknowledged_motion is None
+                or not 0. <= now-motion.feedback_at <= .15 or frame is None
+                or not 0. <= now-frame.stamp < NEAR_DEPTH_MAX_AGE_S or not rest or len(rest[1]) != 1):
+            return False
+        leg, = rest[1]
+        if abs(leg.distance) > .30+1.e-8 or abs(leg.angle) > .25+1.e-8:
+            return False
+        gaps = self._wheel_world.recent_wheel_bridges(epoch, now-STATIC_CONTACT_S)
+        if not gaps or min(frame.stamp, motion.feedback_at) < gaps[-1].end_s:
+            return False
+        return raw_supports_rolling_sweeps(frame, route_sweeps(rest, braking_sweeps(motion, now)), clearance)
+
+    def _gap_conflicts(self, epoch, pose, bounds, geometry, views, contact, now):
+        """Allow a fresh local edge before fusion catches up if older hits are disjoint."""
+        world = self._wheel_world
+        if world is None or bounds is None or not world.recent_wheel_bridges(epoch, now-STATIC_CONTACT_S):
+            return False
+        xmin, ymin, xmax, ymax = bounds
+        radius = math.hypot(max(abs(xmin-pose.x), abs(xmax-pose.x)),
+                            max(abs(ymin-pose.y), abs(ymax-pose.y)))
+        def margin(stamp):
+            shift, angle = world.gap_map_error(epoch, stamp)
+            return shift + 2.*(radius+shift)*math.sin(min(angle, math.pi)*.5)
+
+        if geometry is not None:
+            pad = margin(geometry.stamp)
+            if not math.isfinite(pad):
+                return True
+            if pad and not geometry.grid.box_clear((xmin+xmax)*.5-geometry.origin[0],
+                                                   (ymin+ymax)*.5-geometry.origin[1], 0.,
+                                                   (xmax-xmin)*.5+pad, (ymax-ymin)*.5+pad):
+                return True
+        for view, until in views:
+            if until <= now:
+                continue
+            pad = margin(view.stamp)
+            if not math.isfinite(pad):
+                return True
+            if pad and not clear_outside_sweeps(view, (xmin-pad, ymin-pad, xmax+pad, ymax+pad), 16384):
+                return True
+        if contact is not None and now < contact.expires_at:
+            pad = margin(contact.frame.stamp)
+            if pad:
+                x, y = contact.world_center
+                pad += contact.frame.resolution * .71
+                return xmin-pad <= x <= xmax+pad and ymin-pad <= y <= ymax+pad
+        return False
 
     @contextmanager
     def _checked_publication(self, path, data, fence, checked_geometry, *, candidate=None, rolling_raw=None,
-                             checked_windows=(), initial_contact=None, offer_first_leg=None):
+                             checked_windows=(), initial_contact=None, offer_first_leg=None, renewing=None,
+                             held_route=None, recheck_first_edge=False, timing=None):
         """Yield under the commit lock after sweeping immutable evidence outside it.
 
         After a clear pass, only new exposures need a route sweep. Changed
@@ -1245,22 +1823,29 @@ class UnifiedRoutePlanner:
                 with self._cv:
                     yield 'first_leg_published_first', None, None
                 return
+            if timing is not None:
+                timing.mark('prepare_ms')
             with self._cv:
+                if timing is not None:
+                    timing.mark('exchange_lock_wait_ms')
                 now = self.clock()
                 if (self._stopped or self.error is not None or self._withdrawal or self._obstruction
                         or self._scope != data.scope or self._physical_epoch != data.scope[1]
                         or self._generation != data.generation or self._fence != fence):
                     yield 'authority_changed', None, None
                     return
-                if now >= path.valid_until and (candidate is None
-                        or self._new_first_leg_frame(candidate, self._input, now) is None):
+                if now >= path.valid_until:
                     yield 'publication_evidence_expired', None, None
                     return
                 geometry, contact = self._geometry, self._near_contact
                 near, raw = self._near_map, self._raw_frame
-                motion = self._publication_motion(data, now)
+                motion = self._publication_motion(data, now, held_route)
                 pose = motion.pose if motion is not None else self._input.pose
                 views = self._publication_views(now)
+            if timing is not None:
+                timing.mark('snapshot_ms')
+                timing.passes += 1
+                timing.max_views = max(timing.max_views, len(views))
             if contact is not initial_contact:
                 self._trace_plan("deferred", data, geometry, reason="newer_contact_during_check")
                 initial_contact = contact
@@ -1268,11 +1853,29 @@ class UnifiedRoutePlanner:
             # entire fixed first edge so a new pose can join anywhere on it.
             # Once the wheels move, their own remainder and braking sweeps apply.
             fixed_first_leg = candidate is not None and _confirmed_still(motion)
-            sweep_pose = path.start if fixed_first_leg else pose
+            # A solved turn and its translating exit are one fixed path.
+            # At rest, check the full pivot from its planned origin: the next
+            # measured pose may then join its already swept prefix just as a
+            # local edge can. A moving axle still needs its own braking sweep.
+            stopped_detour = (candidate is None and rolling_raw is None and held_route is None
+                              and path.reason in ('follow_station', 'obstacle_detour')
+                              and len(path.segments) >= 2 and not path.segments[0].distance
+                              and path.segments[1].distance > 0. and _confirmed_still(motion)
+                              and checked_leg_join(motion, motion, path.start, path.segments[0],
+                                                   path.clearance_m) is not None)
+            sweep_pose = path.start if fixed_first_leg or stopped_detour else pose
             rest = route_remainder(path, sweep_pose) if path.segments else None
             measured = replace(geometry, clearance=path.clearance_m) if geometry else None
+            review_frame = candidate.frame if candidate is not None else None
+            if (renewing is not None and motion is not None and motion.route is renewing
+                    and self._edge_checked_since_gap(renewing)):
+                review_frame = rolling_raw
+            gap_review = (held_route is None
+                          and self._post_gap_edge(data.scope[1], review_frame, now, motion, rest, path.clearance_m))
+            if gap_review and measured is not None:
+                measured = measured.measured_history()
             reason = None
-            brakes = braking_sweeps(motion, now)
+            brakes = braking_sweeps(motion, now, coast_s=LATE_FEEDBACK_HOLD_S if held_route is not None else 0.)
             # The near/history workers clear the retained witness on a new observation.
             # A new solve against the same inputs must not undo a braking restriction
             # by reusing a free raster already present when that restriction was set.
@@ -1287,45 +1890,76 @@ class UnifiedRoutePlanner:
                                          path.clearance_m) if motion and motion.acknowledged_motion is not None else None)
                 if join is None:
                     reason = 'wheel_join_changed'
+                elif recheck_first_edge or (rolling_raw is candidate.frame and rest[1][0].distance > NEAR_LOOKAHEAD_M+1.e-8):
+                    # Recheck the actual remainder and physical brake distance
+                    # on the raster that authorizes this edge.
+                    remainder = rest[1][0]
+                    if remainder.distance > NEAR_LOOKAHEAD_M+1.e-8 and (
+                            candidate.frame.source_depth_valid is not True or measured is None or measured.measured_grid is not None):
+                        reason = 'near_extension_unobserved'
+                    else:
+                        checked, reason, _ = check_current_leg(
+                            motion, rest[0], remainder, candidate.frame, measured, now,
+                            clearance=path.clearance_m, max_distance=max(NEAR_LOOKAHEAD_M, remainder.distance))
+                        reason = None if checked == remainder else reason
                 elif motion is not candidate.motion and not braking_within_leg(motion, candidate.segment, join):
                     allowed, reason, _ = recheck_join_braking(
                         motion, rest[0], rest[1][0], candidate.frame, measured, now, clearance=path.clearance_m,
-                        retained_contact=retained_contact, sources=tuple(view for view, _ in views))
+                        retained_contact=retained_contact, sources=tuple(view for view, _ in views),
+                        max_distance=max(NEAR_LOOKAHEAD_M, candidate.segment.distance))
                     if allowed:
                         reason = None
             changed_join = previous_sweep_pose is not None and sweep_pose != previous_sweep_pose
+            check_history = (geometry is not checked_geometry or changed_join or gap_review
+                             or (candidate is not None and measured is not None and measured.measured_grid is not None))
             if reason is None and rest and measured and (
-                    ((geometry is not checked_geometry or changed_join) and not _path_clear(measured, *rest))
+                    (check_history and not _path_clear(measured, *rest))
                     or any(not measured.safe(at, arc) for at, arc in brakes)):
                 reason = 'history_obstructs_remainder'
             if reason is None and rest and retained_contact is not None and now < retained_contact.expires_at:
                 if (retained_contact.blocks(*rest, path.clearance_m)
                         or any(retained_contact.blocks(at, (arc,), path.clearance_m) for at, arc in brakes)):
                     reason = 'near_obstacle_retained'
+            sweeps = route_sweeps(rest, brakes) if reason is None else ()
+            bounds = sweep_world_bounds(sweeps, path.clearance_m)
+            if timing is not None:
+                timing.mark('join_and_history_ms')
             if reason is None and rest:
                 # Solver checks cover the entire original route. A different
                 # join on a later pass can expose previously skipped sections.
                 known = {(id(view), until) for view, until in checked_windows} if not changed_join else set()
-                checked_views = tuple(view for view, until in views if (id(view), until) in known
-                                      or (candidate is not None and view is candidate.frame))
+                checked_views = () if gap_review else tuple(
+                    view for view, until in views if (id(view), until) in known
+                    or (candidate is not None and view is candidate.frame))
                 hit = pending_route_contact(path, sweep_pose, motion, views, now, checked=checked_views,
-                                            checked_brakes=bool(attempt and motion is checked_motion))
+                                            checked_brakes=bool(attempt and motion is checked_motion), brakes=brakes,
+                                            prepared_sweeps=(sweeps, bounds))
                 if hit is not None:
                     reason = 'new_depth_blocks_candidate'
-            sweeps = route_sweeps(rest, brakes) if reason is None else ()
-            if rolling_raw is not None and reason is None and not raw_supports_rolling_sweeps(
-                    rolling_raw, sweeps, path.clearance_m):
+            if timing is not None:
+                timing.mark('near_views_ms')
+            if (rolling_raw is not None and reason is None and not (gap_review and rolling_raw is review_frame)
+                    and not raw_supports_rolling_sweeps(
+                        rolling_raw, sweeps, path.clearance_m)):
                 reason = 'full_depth_does_not_support_rolling_edge'
-            bounds = sweep_world_bounds(sweeps, path.clearance_m)
-            proof = SweptCellProof(sweeps, path.clearance_m) if attempt and sweeps else None
+            if reason is None and not gap_review and self._gap_conflicts(data.scope[1], pose, bounds, geometry, views, contact, now):
+                reason = 'older_obstacle_within_wheel_gap_margin'
+            # Camera updates routinely land during a bypass sweep. Check their
+            # occupied cells against its real shape on the first pass too.
+            proof = (SweptCellProof(sweeps, path.clearance_m)
+                     if reason is None and sweeps and (attempt or stopped_detour) else None)
             reviewed_windows = {(id(view), until) for view, until in views}
             brake_window = None
-            if (reason is None and candidate is None and rolling_raw is not None and len(path.segments) == 1
+            if (held_route is None and reason is None and candidate is None and rolling_raw is not None and len(path.segments) == 1
                     and measured is not None and motion is not None and motion.acknowledged_motion is not None
                     and motion.braking_rpm_s > 0. and not _same_motion(motion, self._motion)
                     and (contact is None or contact.expires_at <= now)):
                 brake_window = clear_braking_window(motion, now, path.clearance_m, measured, rolling_raw, views)
+            if timing is not None:
+                timing.mark('remaining_geometry_ms')
             with self._cv:
+                if timing is not None:
+                    timing.mark('exchange_lock_wait_ms')
                 latest = self._input
                 if (self._stopped or self.error is not None or self._withdrawal or self._obstruction
                         or latest is None or latest.scope != data.scope or self._physical_epoch != data.scope[1]
@@ -1341,12 +1975,16 @@ class UnifiedRoutePlanner:
                     delta = [view for view, until in self._publication_views(self.clock())
                              if (id(view), until) not in reviewed_windows]
                     same_views = len(delta) <= 4 and all(clear_outside_sweeps(view, bounds, 16384, proof) for view in delta)
-                fresh = self._publication_motion(data, self.clock())
+                    if same_views and delta and self._wheel_world is not None:
+                        same_views = not self._wheel_world.recent_wheel_bridges(
+                            data.scope[1], min(view.stamp for view in delta))
+                fresh = self._publication_motion(data, self.clock(), held_route)
                 # Timestamp-only wheel updates certify the same fixed sweeps.
                 same_motion = _same_motion(motion, fresh)
-                if (not same_motion and fixed_first_leg and reason is None and _confirmed_still(fresh)
-                        and fresh.feedback_at >= motion.feedback_at):
-                    same_motion = checked_leg_join(candidate.motion, fresh, candidate.start, candidate.segment,
+                if (not same_motion and (fixed_first_leg or stopped_detour) and reason is None
+                        and _confirmed_still(fresh) and fresh.feedback_at >= motion.feedback_at):
+                    baseline = candidate.motion if fixed_first_leg else motion
+                    same_motion = checked_leg_join(baseline, fresh, path.start, path.segments[0],
                                                    path.clearance_m) is not None
                 if (not same_motion and brake_window is not None and same_views and self._geometry is geometry
                         and self._near_contact is contact
@@ -1357,9 +1995,15 @@ class UnifiedRoutePlanner:
                     same_motion = True
                     self._trace_plan('direct_rolling_join_checked', data, geometry,
                                      source_cap=rolling_raw.cap, review_pass=attempt + 1)
+                if timing is not None:
+                    timing.mark('recheck_inputs_ms')
                 if (self._geometry is geometry and self._near_contact is contact
                         and same_views and same_motion
                         and (fresh is not None or latest.pose == pose)):
+                    if gap_review and (self.clock()-review_frame.stamp >= NEAR_DEPTH_MAX_AGE_S
+                                       or self._wheel_world.epoch != data.scope[1]
+                                       or self._wheel_world.recent_wheel_bridges(data.scope[1], review_frame.stamp)):
+                        reason = 'wheel_gap_review_changed'
                     yield reason, geometry, fresh
                     return
                 if candidate is not None and attempt + 1 == MAX_PUBLICATION_PASSES:
@@ -1423,7 +2067,8 @@ class UnifiedRoutePlanner:
                                             or prior.route is not progress.route)
         if stopped or changed:
             self._motion_review += 1
-        if replan or stopped or changed:
+        edge_wait = self._edge_waiting_wheels
+        if replan or stopped or changed or (edge_wait is not None and edge_wait.ready(progress, self.clock())):
             # Never let a busy map lock or the optional candidate checker block the motor.
             # The publication worker also inspects these counters once per control period.
             if self._cv.acquire(blocking=False):
@@ -1474,7 +2119,7 @@ class UnifiedRoutePlanner:
                         if (self._latest is offered and self._physical_epoch == scope[1] and self._scope == scope
                                 and self.clock() < pending_hit.expires_at
                                 and (self._near_map is frame or not pending_hit.cleared_by(self._near_map))):
-                            self._near_contact = pending_hit
+                            pending_hit = self._set_near_contact(pending_hit, "pending_route_obstructed", frame)
                             self._obstruction = (scope, pending_hit, progress.pose)
                             self._cv.notify_all()
                             continue
@@ -1487,8 +2132,12 @@ class UnifiedRoutePlanner:
             verified = None
             if hit is None and active is not None and active.revision >= fence:
                 # Check the executing arc even while another global route is offered or solving.
-                def check_active(*args, **fields):
-                    return check_current_leg(*args, **fields, sources=sources)
+                def check_active(progress, start, segment, frame, retained, now, **fields):
+                    return _check_station_prefix(
+                        goal, progress, start, segment, frame, retained, now, sources=sources, **fields,
+                        allow_extension=(active.reason == 'global_first_leg' and len(active.segments) == 1
+                                         and active.segments[0].distance > NEAR_LOOKAHEAD_M+1.e-8
+                                         and retained is not None and retained.measured_grid is None))
                 verified, _, hit = check_continuation(progress, active, progress.segment, progress.fraction,
                                                       frame, retained, now, retained_contact=retained_contact,
                                                       check_leg=check_active)
@@ -1496,6 +2145,18 @@ class UnifiedRoutePlanner:
                 if verified is not None:
                     deadline = frame.stamp+NEAR_DEPTH_MAX_AGE_S
                     with self._cv:
+                        # This result belongs to the finite arc already acknowledged by both wheels.
+                        # A candidate or a clear 30 cm prefix of a longer path cannot extend that path.
+                        leg = active.segments[verified.index]
+                        remainder = 1. - verified.fraction
+                        if (len(active.segments) == 1 and verified.segment ==
+                                Segment(leg.distance * remainder, leg.angle * remainder)
+                                and scope == self._scope and self._physical_epoch == scope[1]
+                                and self._near_map is frame and self._raw_frame is raw
+                                and self._fence == fence and self._near_contact is contact
+                                and self._geometry is geometry and self._motion is not None
+                                and self._motion.route is active and self._executing == active.revision):
+                            self._record_moving_review(active, deadline, verified.fraction)
                         if (scope == self._scope and self._near_map is frame and self._fence == fence
                                 and self._motion is not None and self._motion.route is active
                                 and deadline > self._route_evidence.get(active.revision, (math.inf,))[0]):
@@ -1515,11 +2176,34 @@ class UnifiedRoutePlanner:
                         segment, candidate_start = verified.segment, verified.start
                         reason = "verified_active_prefix"
                     else:
-                        segment, reason, hit = check_current_leg(
-                            progress, candidate_start, legs[0], frame, retained, now, clearance=clearance,
-                            retained_contact=retained_contact, sources=sources)
+                        candidate_history = retained
+                        short = bounded_local_segment(legs[0])
+                        if retained is not None and retained.measured_grid is not None:
+                            local = retained.for_pose(candidate_start, clearance)
+                            if self._post_gap_edge(scope[1], frame, now, progress, (candidate_start, (short,)), local.clearance):
+                                clearance = local.clearance
+                                candidate_history = replace(retained.measured_history(), clearance=clearance)
+                        segment, reason, hit = _check_station_prefix(
+                            goal, progress, candidate_start, legs[0], frame, candidate_history, now,
+                            clearance=clearance, retained_contact=retained_contact, sources=sources,
+                            allow_extension=retained is not None and retained.measured_grid is None)
                     deadline, _ = continuation_deadline(frame, progress, goal)
                     blocks_active = reason == "near_braking_obstructed"
+            # A near raster can finish after a newer full raster. Only when
+            # the first hit is explicitly cleared, recheck its neighbours off-lock.
+            full = self._raw_frame
+            if hit is not None and hit.frame is frame and full is not None and hit.cleared_by(full):
+                sweeps = [(progress.pose, Segment(0., 0.)), *braking_sweeps(progress, now)]
+                if blocks_active:
+                    edge = (route_leg_remainder(active, progress.pose, progress.segment, progress.fraction)
+                            if active is not None else None)
+                    if edge is not None:
+                        sweeps.append((edge[0], bounded_local_segment(edge[1])))
+                else:
+                    sweeps.append((candidate_start, bounded_local_segment(legs[0])))
+                hit = remaining_near_contact(frame, full, sweeps, clearance)
+                if hit is None:
+                    reason = "new_full_evidence_free"
             checked_at = time.perf_counter()
             with self._cv:
                 now = self.clock()
@@ -1537,16 +2221,24 @@ class UnifiedRoutePlanner:
                         else:
                             self._near_waiting_wheels = waiting
                 if cleared is not None and self._near_contact is cleared:
-                    self._near_contact = None
-                    if self._obstruction is not None and self._obstruction[1] is cleared:
-                        self._obstruction = None
+                    self._set_near_contact(None, "new_near_evidence_free", frame)
                 if hit is not None and now < hit.expires_at:
+                    if (hit.frame is frame and full is not self._raw_frame and self._raw_frame is not None
+                            and hit.cleared_by(self._raw_frame)):
+                        self._near_ready.set()
+                        continue
+                    # The braking sweep can return the retained witness itself. A
+                    # concurrent full-depth clearance/replacement supersedes it.
+                    if hit is retained_contact and self._near_contact is not hit:
+                        self._near_ready.set()
+                        continue
                     # An intervening depth hole cannot erase a measured cell.
                     # A newer explicit free observation can clear it.
                     if self._near_map is not frame and hit.cleared_by(self._near_map):
                         continue
                     if blocks_active or self._near_contact is None or now >= self._near_contact.expires_at:
-                        self._near_contact = hit
+                        hit = self._set_near_contact(hit, "active_route_obstructed" if blocks_active else
+                                                    "candidate_obstructed", frame)
                     if blocks_active:
                         self._obstruction = (data.scope, hit, progress.pose)
                     self._cv.notify_all()
@@ -1577,6 +2269,72 @@ class UnifiedRoutePlanner:
                     if reason is not None:
                         self._trace_map("local_evidence" if accepted else "near_local_waiting", frame,
                                         data.scope[1], revision=self._map_revision, reason=reason)
+            # Normal publication and obstacle withdrawals have already been delivered.
+            if self.straight_cruise_enabled and hit is None and retained_contact is None:
+                self._review_current_cruise(frame, scope)
+
+    def _review_current_cruise(self, frame, scope):
+        """Optional coverage of the paired motor route after the normal update has finished."""
+        if not self._cv.acquire(blocking=False):
+            return
+        try:
+            now = self.clock()
+            data, progress = self._input, self._motion
+            active = progress.route if progress else None
+            if (data is None or data.scope != scope or active is None
+                    or (active.session_id, active.epoch) != scope or (progress.scope or scope) != scope
+                    or active.revision != self._executing or data.goal_generation != active.goal_generation
+                    or self._near_map is not frame or not 0. <= now-frame.stamp < NEAR_DEPTH_MAX_AGE_S
+                    or self._near_contact is not None or now >= self.execution_deadline(active)):
+                return
+            raw, geometry, goal = self._raw_frame, self._geometry, data.goal
+            prior = self._straight_review
+            if prior is not None and prior.route is active and prior.frame is frame and prior.geometry is geometry:
+                return
+            views = self._publication_views(now)
+        finally:
+            self._cv.release()
+
+        def superseded():
+            current, motion, offered = self._input, self._motion, self._latest
+            at = self.clock()
+            return (motion is None or motion.route is not active or self._executing != active.revision
+                    or current is None or current.scope != scope or current.goal_generation != data.goal_generation
+                    or self._near_map is not frame or self._raw_frame is not raw or self._geometry is not geometry
+                    or self._near_contact is not None or at >= frame.stamp+NEAR_DEPTH_MAX_AGE_S
+                    or at >= self.execution_deadline(active)
+                    or (offered is not active and not _StraightReview.possible_extension(active, offered)))
+
+        wall, cpu = time.perf_counter(), time.thread_time()
+        if superseded():
+            proof, reason = None, 'cruise_inputs_superseded'
+        else:
+            proof, reason = self._assess_straight_cruise(
+                active, frame, raw, geometry, progress, goal, now, views, cancelled=superseded)
+        if proof is not None:
+            reason = 'changed_during_review'
+            if self._cv.acquire(blocking=False):
+                try:
+                    if not superseded():
+                        latest_goal, wheels = self._input.goal, self._motion
+                        at = self.clock()
+                        if (latest_goal is not None and latest_goal.mode == 'follow'
+                                and latest_goal.evidence_kind == 'metric' and at < latest_goal.valid_until
+                                and wheels is not None and wheels.route is active
+                                and 0. <= at-wheels.feedback_at <= .15
+                                and _supports_remaining_route(active, latest_goal, wheels.pose)):
+                            self._straight_review = proof
+                            reason = 'reviewed'
+                finally:
+                    self._cv.release()
+        at = self.clock()
+        if self.trace is not None and at-self._last_cruise_log_at >= .5:
+            self._last_cruise_log_at = at
+            self._trace_map("straight_cruise_review", frame, scope[1], reason=reason,
+                            revision=geometry.revision if geometry is not None else None,
+                            route_revision=active.revision, target_cap=getattr(goal, "cap", None),
+                            review_wall_ms=(time.perf_counter()-wall)*1000.,
+                            review_thread_cpu_ms=(time.thread_time()-cpu)*1000.)
 
     def _raster_loop(self):
         history = prior_epoch = None
@@ -1606,7 +2364,7 @@ class UnifiedRoutePlanner:
             wall_start = time.perf_counter()
             cpu_start = time.thread_time()
             if epoch!=prior_epoch or history is None or history.static.resolution!=frame.resolution:
-                pending = _MapHistory(frame.resolution)
+                pending = _MapHistory(frame.resolution, wheel_world=self._wheel_world)
             else:
                 pending = history.fork()
             pending.fusion_timings = {} if self.trace is not None else None
@@ -1614,6 +2372,9 @@ class UnifiedRoutePlanner:
             geometry = pending.update(frame,epoch,revision)
             contact_cleared = (geometry is not None and previous_contact is not None
                                and previous_contact.cleared_by(frame))
+            proof = self._straight_review
+            old_corridor_clear = (geometry is not None and proof is not None
+                                  and geometry.safe(proof.start, proof.segment))
             build_thread_cpu_ms = (time.thread_time()-cpu_start)*1000.
             build_wall_ms = (time.perf_counter()-wall_start)*1000.
             finished_at = self.clock()
@@ -1633,13 +2394,70 @@ class UnifiedRoutePlanner:
                     pending.cancelled = None
                     history, prior_epoch = pending, epoch
                     if contact_cleared and self._near_contact is previous_contact:
-                        self._near_contact = None
-                        if self._obstruction is not None and self._obstruction[1] is previous_contact:
-                            self._obstruction = None
+                        self._set_near_contact(None, "new_full_evidence_free", frame)
                     self._map_revision = revision
+                    if not old_corridor_clear or self._straight_review is not proof:
+                        self._straight_review = None
                     self._geometry = geometry
                     self._trace_map("available", frame, epoch, revision=revision, **diagnostics)
                 self._cv.notify_all()
+
+    def _renew_checked_edge(self, route, frame):
+        """Check the active finite edge on depth arrival, independently of candidate generation."""
+        environment_until = frame.stamp + NEAR_DEPTH_MAX_AGE_S
+        with self._cv:
+            now = self.clock()
+            data, motion = self._input, self._motion
+            self._edge_waiting_wheels = None
+            current_until = self.execution_deadline(route)
+            if (self._latest is not route or not _renewable_follow_arc(route)
+                    or self._near_map is not frame and not any(v is frame for v in self._recent_near)
+                    or not 0. <= now-frame.stamp < NEAR_DEPTH_MAX_AGE_S
+                    or motion is None or motion.route is not route
+                    or motion.acknowledged_motion is None
+                    or not now < current_until <= now + continuation_reserve(motion) + self._delivery_horizon
+                    or data is None or data.goal is None or route.goal_generation != data.goal_generation
+                    or min(environment_until, data.goal.valid_until)-current_until < CONTROL_PERIOD_S
+                    or not _supports_remaining_route(route, data.goal, motion.pose)):
+                return False
+            held_route = route if route.reason == 'global_first_leg' and now-motion.feedback_at > .15 else None
+            retry_until = min(current_until, environment_until, data.goal.valid_until)
+            if self._publication_motion(data, now, held_route) is None:
+                self._edge_waiting_wheels = _AwaitedWheels(motion.feedback_at, retry_until, None)
+                self._trace_plan('rolling_edge_waiting_wheels', data, self._geometry,
+                                 route_revision=route.revision, source_cap=frame.cap,
+                                 wheel_sample_at=motion.feedback_at, retry_until=retry_until)
+                return False
+            fence, contact = self._fence, self._near_contact
+        # Recheck the exact remaining arc and both stopping sweeps on the live
+        # join. New camera and encoder samples may arrive during that review.
+        path = replace(route, valid_until=min(environment_until, data.goal.valid_until))
+        with self._checked_publication(path, data, fence, None, rolling_raw=frame,
+                                       initial_contact=contact, renewing=route, held_route=held_route) as (reason, geometry, fresh):
+            latest, now = self._input, self.clock()
+            if (not reason and fresh is None and self._motion is not None
+                    and self._motion.route is route and now < retry_until):
+                self._edge_waiting_wheels = _AwaitedWheels(motion.feedback_at, retry_until, None)
+            if (reason or self._latest is not route or fresh is None or fresh.route is not route
+                    or fresh.acknowledged_motion is None or not wheels_support_direction(fresh, route.segments[0])
+                    or latest.goal is None or not _supports_remaining_route(route, latest.goal, fresh.pose)):
+                return False
+            old = self.execution_deadline(route)
+            if held_route is None and self._executing == route.revision:
+                self._record_moving_review(route, environment_until, fresh.fraction)
+            self._refresh_evidence(route, environment_until=environment_until, checked_motion=fresh, held_route=held_route)
+            until = self.execution_deadline(route)
+            if until <= old:
+                at_commit = self.clock()
+                current = self._publication_motion(latest, at_commit, held_route)
+                if at_commit < retry_until and not _same_motion(fresh, current):
+                    self._edge_waiting_wheels = _AwaitedWheels(fresh.feedback_at, retry_until, None)
+                return False
+            self._trace_plan('rolling_edge_renewed', latest, geometry, route_revision=route.revision,
+                             source_cap=frame.cap, previous_available_ms=(old-now)*1000.,
+                             available_ms=(until-now)*1000., wheel_sample_at=fresh.feedback_at,
+                             wheel_age_ms=(now-fresh.feedback_at)*1000., held_wheel_review=held_route is not None)
+            return True
 
     def _review_raw_frame(self, frame, data, routes, pose, *, near=None, stopped_view=False):
         now = self.clock()
@@ -1660,7 +2478,7 @@ class UnifiedRoutePlanner:
         for route in routes:
             if not route.segments or route.revision < self._fence or route.revision <= self._completed_revision:
                 continue
-            expired = now >= self.execution_deadline(route)
+            expired = now >= self.moving_deadline(route)
             if expired:
                 if near is None and route is current and route.revision != route.restriction_revision:
                     with self._cv:
@@ -1696,7 +2514,7 @@ class UnifiedRoutePlanner:
                 if state in ("blocked", "braking_blocked") and hit is not None:
                     if newest is not frame and hit.cleared_by(newest):
                         continue
-                    self._near_contact = hit
+                    hit = self._set_near_contact(hit, state, frame)
                     if state == "blocked" and route is not current and self._latest is current:
                         # A collision on an older, unacknowledged alternative cannot erase
                         # the current path if this cell is outside its checked remainder.
@@ -1705,7 +2523,7 @@ class UnifiedRoutePlanner:
                             start, clipped = rest
                             route = current
                     reason = "measured_route_limit" if clipped else "near_route_obstructed"
-                    deadline = self.execution_deadline(route) if clipped else self.clock()
+                    deadline = min(self.moving_deadline(route), deadline) if clipped else self.clock()
                     self._obstruction = (data.scope, hit, pose)
                     self._publish(self._input, clipped, start, reason, deadline, self._map_revision, restrict=True,
                                   clearance=route.clearance_m, speed_limit=route.speed_limit_rpm, basis=route)
@@ -1756,7 +2574,7 @@ class UnifiedRoutePlanner:
                         and self._input is not None and self._input.generation == req.data.generation
                         and self._withdrawal is None and self._physical_epoch == route.epoch and self.clock() < hit.expires_at
                         and (newest is frame or not hit.cleared_by(newest))):
-                    self._near_contact = hit
+                    hit = self._set_near_contact(hit, state, frame)
                     self._obstruction = (req.data.scope, hit, pose)
                     self._cv.notify_all()
             self._trace_map("active_route_review", frame, route.epoch, reason=state, route_revision=route.revision)
@@ -1813,7 +2631,7 @@ class UnifiedRoutePlanner:
                                    checked_motion=result.wheels):
                 skip = 'wheel_join_changed'
             elif result.blocker is not None:
-                self._near_contact = result.blocker
+                self._set_near_contact(result.blocker, "measured_route_limit", req.frame)
         self._trace_map("global_remainder_review", req.frame, route.epoch, reason=skip or reason,
                         route_revision=route.revision, source=req.source, published=skip is None)
 
@@ -1832,6 +2650,7 @@ class UnifiedRoutePlanner:
 
     def _needs_first_leg(self, current, data, motion, candidate, now):
         if (current is None or current.revision <= self._completed_revision or not current.segments
+                or not self._route_within_wheel_margin(current, motion.pose)
                 or not _supports_remaining_route(current, data.goal, motion.pose)):
             return True
         rest = route_remainder(current, motion.pose)
@@ -1846,19 +2665,39 @@ class UnifiedRoutePlanner:
             # A just-offered route may still be waiting for its first wheel ACK.
             # Use the real motion sample even when that ACK names its predecessor.
             # Only the checked overlap gets a new horizon, never the old long tail.
-            _, reserve = continuation_deadline(candidate.frame, motion, data.goal)
+            reserve = continuation_reserve(motion)
             return (candidate.deadline > deadline and deadline - now <= reserve + self._delivery_horizon
                     and _overlaps_follow_arc(current, data.goal, rest[1][0], motion, candidate))
         if now >= deadline:
             return True
-        if motion.route is not current:
-            return False
         # Extend a finite first edge before endpoint braking; refreshing its
         # timestamp alone cannot provide more drivable distance or turn angle.
         original, remaining = current.segments[0], rest[1][0]
+        if motion.route is not current:
+            # During startup the drive may acknowledge a small forward pair
+            # while the encoder still has no attributable leg. Only consider
+            # a same-direction, fully covered overlap on a newer depth frame.
+            environment_until = self._route_evidence.get(current.revision, (current.valid_until,))[0]
+            if (motion.route is not None or current.restriction_revision >= current.revision
+                    or original.distance <= 0. or data.goal.evidence_kind != 'metric'
+                    or candidate.frame.source_depth_valid is not True
+                    or candidate.frame.stamp + NEAR_DEPTH_MAX_AGE_S <= environment_until):
+                return False
+        if (candidate.deadline - deadline >= CONTROL_PERIOD_S
+                and deadline - now <= continuation_reserve(motion) + self._delivery_horizon
+                and _overlaps_follow_arc(current, data.goal, remaining, motion, candidate, cover_remaining=True)):
+            # At low speed the lease can run out before the axle advances 3 cm.
+            # Renew at the live join if the checked arc preserves the remaining
+            # travel and buys at least a full control period with new evidence.
+            return True
+        if motion.route is not current:
+            return False
         if abs(remaining.distance or remaining.angle) >= .7*abs(original.distance or original.angle):
             budget = motion.execution_budget
-            if budget is None or not self._renewal_due(budget, deadline, now) or candidate.deadline < deadline:
+            # Rechecking the old endpoint buys time for the handoff. It must
+            # not cancel a useful spatial extension that was already due.
+            extension_by = min(current.valid_until, deadline)
+            if budget is None or not self._renewal_due(budget, extension_by, now) or candidate.deadline < deadline:
                 return False
             # The wheels can reach their braking window even early on a short
             # arc. Advance only if the checked curve adds travel beyond its
@@ -1874,23 +2713,6 @@ class UnifiedRoutePlanner:
         end, new_end = original.advance(current.start), candidate.segment.advance(candidate.start)
         shift = math.hypot(end.x-new_end.x, end.y-new_end.y)
         return shift + abs(_wrapped(end.yaw-new_end.yaw))*MEASURED_BODY.radius >= .03
-
-    def _new_first_leg_frame(self, candidate, latest, now):
-        """A later independently checked exposure for the same first-edge objective.
-
-        The publisher must still sweep its own fixed curve and both braking arcs
-        against this frame and all other current evidence before committing it.
-        """
-        newer = self._local_candidate
-        if (newer is None or latest is None or latest.goal is None
-                or newer.frame.stamp <= candidate.frame.stamp or now >= newer.deadline
-                or newer.fence != candidate.fence or newer.data.scope != latest.scope
-                or newer.data.generation != candidate.data.generation
-                or self._near_map is not newer.frame and not any(f is newer.frame for f in self._recent_near)
-                or not _same_destination(newer.data.goal, latest.goal, candidate.start)
-                or not _same_destination(candidate.data.goal, latest.goal, candidate.start)):
-            return None
-        return newer.frame
 
     @staticmethod
     def _rolling_raw_until(candidate, current, goal, motion, geometry, raw, now):
@@ -1911,14 +2733,47 @@ class UnifiedRoutePlanner:
     def _offer_first_leg(self, candidate):
         """The global publisher may issue its direct first edge while the tail is solving."""
         started = self.clock()
+        reason = self._commit_first_leg(candidate, started)
+        if reason is True:
+            return True
+        updated_station = reason in ('station_shortened_during_check', 'shared_approach_during_check')
+        if not updated_station and reason not in ('publication_evidence_expired', 'insufficient_braking_time'):
+            return False
+        # A newer depth raster can arrive before the near worker produces
+        # another hint. Recheck the original finite arc once using that actual
+        # exposure. Another blocked or late pass yields to the next proposal.
+        attempted = candidate.frame
+        with self._cv:
+            latest = self._near_map
+        newer_depth = (latest is not None and latest.stamp > attempted.stamp
+                       and 0. <= self.clock()-latest.stamp < NEAR_DEPTH_MAX_AGE_S)
+        if newer_depth or updated_station:
+            if newer_depth:
+                attempted = latest
+            reason = self._commit_first_leg(candidate, started, latest if newer_depth else None)
+            if reason is True:
+                return True
+        if reason in ('publication_evidence_expired', 'insufficient_braking_time'):
+            with self._cv:
+                if self._local_candidate is candidate:
+                    self._awaiting_first_leg_depth = (candidate, attempted.stamp)
+        return False
+
+    def _commit_first_leg(self, candidate, started, refreshed_frame=None):
         queue_ms = (started-candidate.ready_at)*1000. if candidate.ready_at is not None else None
+        timing = _FirstLegTiming() if self.trace is not None else None
 
         def deferred(reason):
             self._trace_plan('first_leg_deferred', candidate.data, candidate.geometry,
-                             source_cap=candidate.frame.cap, reason=reason, candidate_queue_ms=queue_ms,
-                             publication_wall_ms=(self.clock()-started)*1000.)
+                             source_cap=frame.cap, candidate_source_cap=candidate.frame.cap,
+                             reason=reason, candidate_queue_ms=queue_ms,
+                             publication_wall_ms=(self.clock()-started)*1000.,
+                             **(timing.fields() if timing is not None else {}))
+            return reason
 
         with self._cv:
+            if timing is not None:
+                timing.mark('exchange_lock_wait_ms')
             data, motion, current = self._input, self._motion, self._latest
             now = self.clock()
             if (self._stopped or self.error is not None or self._withdrawal or self._obstruction
@@ -1929,43 +2784,102 @@ class UnifiedRoutePlanner:
                     or not 0. <= now-motion.feedback_at <= .15
                     or not _same_destination(candidate.data.goal, data.goal, candidate.start)):
                 return
-            frame = candidate.frame
-            if self._near_map is not frame and not any(view is frame for view in self._recent_near):
+            frame = refreshed_frame if refreshed_frame is not None else candidate.frame
+            if (self._near_map is not frame and self._raw_frame is not frame
+                    and not any(view is frame for view in self._recent_near)
+                    and not any(view is frame for view in self._recent_raw)):
                 return
             legs = _near_goal_legs(data.goal, candidate.start)
             leg = candidate.segment
+            trimmed = _trim_for_new_station(leg, legs, candidate.data.goal, data.goal, candidate.clearance)
+            if trimmed is not None:
+                leg = trimmed
+                candidate = replace(candidate, segment=leg)
             if not legs or not _serves_first_edge(leg, legs[0], candidate.clearance):
                 deferred('goal_direction_changed')
                 return
             deadline, reserve = continuation_deadline(frame, motion, data.goal)
             rolling_raw = None
-            if deadline-now <= reserve:
+            if refreshed_frame is None and deadline-now <= reserve:
                 until = self._rolling_raw_until(candidate, current, data.goal, motion,
                                                 self._geometry, self._raw_frame, now)
                 if until > deadline:
                     rolling_raw = self._raw_frame
                     deadline = min(until, data.goal.valid_until)
-            effective = replace(candidate, deadline=deadline) if rolling_raw is not None else candidate
-            if not self._needs_first_leg(current, data, motion, effective, now):
-                return
+            # A newer compatible target can cover more of the original depth
+            # lifetime even when no additional full raster was needed.
+            effective = replace(candidate, deadline=deadline) if candidate.deadline != deadline else candidate
             if deadline-now <= reserve:
-                deferred('insufficient_braking_time')
+                return deferred('insufficient_braking_time')
+            if not self._needs_first_leg(current, data, motion, effective, now):
                 return
         proposed = GlobalRoute(*data.scope, 0, self._map_revision, candidate.start, (leg,), deadline,
                                clearance_m=candidate.clearance)
-        # When relying on a full raster for time, verify its coverage on the
-        # moving sweeps and check for conflicting historical obstacles as well.
-        checked_geometry = None if rolling_raw is not None else candidate.geometry
-        with self._checked_publication(proposed, data, candidate.fence, checked_geometry, candidate=candidate,
-                                       rolling_raw=rolling_raw, initial_contact=candidate.contact) as (reason, geometry, fresh):
+        # When changing the source of the lease, verify the route and braking
+        # sweeps on that raster and check historical obstacles independently.
+        review_source = refreshed_frame if refreshed_frame is not None else rolling_raw
+        checked_geometry = None if review_source is not None else candidate.geometry
+        reviewed_candidate = replace(candidate, frame=frame) if refreshed_frame is not None else candidate
+        # A fresh wheel sample can no longer attach to the old arc even while
+        # the last acknowledged forward pair is still rolling. Certify the
+        # replacement arc and both braking sweeps at the new sample instead.
+        before = candidate.motion
+        detached_approach = (
+            refreshed_frame is not None and frame.source_depth_valid is True
+            and frame.stamp > candidate.frame.stamp and data.goal.mode == 'follow'
+            and data.goal.evidence_kind == 'metric' and leg.distance > 0.
+            and current is not None and current is before.route and current.mode == 'follow'
+            and current.restriction_revision < current.revision and now < self.execution_deadline(current)
+            and 0 <= before.segment < len(current.segments) and current.segments[before.segment].distance > 0.
+            and current.segments[before.segment].angle*leg.angle >= 0.
+            and motion.route is None and motion.feedback_at > before.feedback_at
+            and motion.scope == before.scope and motion.acknowledged_motion == before.acknowledged_motion
+            and motion.acknowledged_motion[0] > 0. and min(before.velocity, motion.velocity) > 0.
+            and motion.peak_rpm <= before.peak_rpm)
+        if detached_approach:
+            displacement = math.hypot(motion.pose.x-before.pose.x, motion.pose.y-before.pose.y)
+            displacement += 2.*MEASURED_BODY.radius*abs(math.sin((motion.pose.yaw-before.pose.yaw)*.5))
+            detached_approach = displacement <= candidate.clearance
+        if detached_approach:
+            reviewed_candidate = replace(reviewed_candidate, motion=motion)
+        # A measured wheel sample can lack a leg when a new forward pair is
+        # still taking effect. Validate the entire proposed overlap and both
+        # stopping sweeps on its depth frame before giving it a new lease.
+        unbound_overlap = (motion.route is None and leg.distance > 0. and current is not None
+                           and current.reason == 'global_first_leg' and now < self.execution_deadline(current)
+                           and _supports_remaining_route(current, data.goal, motion.pose))
+        recheck_first_edge = detached_approach or trimmed is not None or unbound_overlap
+        with self._checked_publication(proposed, data, candidate.fence, checked_geometry, candidate=reviewed_candidate,
+                                       rolling_raw=review_source, initial_contact=candidate.contact,
+                                       recheck_first_edge=recheck_first_edge, timing=timing) as (reason, geometry, fresh):
             if reason:
-                deferred(reason)
-                return
+                return deferred(reason)
             latest, now = self._input, self.clock()
             if self._latest is not current or latest.goal is None or fresh is None:
                 deferred('authority_changed')
                 return
             desired = _near_goal_legs(latest.goal, candidate.start)
+            final_trim = (_trim_for_new_station(leg, desired, data.goal, latest.goal, candidate.clearance)
+                          if _same_destination(data.goal, latest.goal, candidate.start) else None)
+            if final_trim is not None:
+                if final_trim.distance < desired[0].distance:
+                    # The first sweep was for a different endpoint. Recheck
+                    # the shared approach once, outside the exchange lock.
+                    return deferred('shared_approach_during_check')
+                # At rest the entire checked start-to-end sweep contains the
+                # shorter arc of identical curvature. Only the new endpoint
+                # needs its own observed support; a moving car needs a new
+                # stopping check against the shorter available distance.
+                if (rolling_raw is not None or not _confirmed_still(fresh) or fresh.route is not None
+                        or not _confirmed_still(motion)
+                        or checked_leg_join(fresh, fresh, candidate.start, final_trim, candidate.clearance) is None
+                        or (final_trim.distance > NEAR_LOOKAHEAD_M+1.e-8 and (frame.source_depth_valid is not True
+                            or geometry is None or not terminal_observed(frame, candidate.start, final_trim)))):
+                    return deferred('station_shortened_during_check')
+                leg = trimmed = final_trim
+                candidate = replace(candidate, segment=leg)
+                proposed = replace(proposed, segments=(leg,))
+                now = self.clock()
             if (not _same_destination(candidate.data.goal, latest.goal, candidate.start)
                     or not desired or not _serves_first_edge(leg, desired[0], candidate.clearance)):
                 deferred('goal_direction_changed')
@@ -1976,29 +2890,21 @@ class UnifiedRoutePlanner:
                 deferred('wheels_not_confirmed_stopped')
                 return
             deadline, reserve = continuation_deadline(frame, fresh, latest.goal)
-            if deadline-now <= reserve:
-                # The publication sweep covered every newer retained view, or
-                # proved its occupied cells disjoint at the locked commit. An
-                # expired first sighting needn't discard that independent check.
-                renewed = self._new_first_leg_frame(candidate, latest, now)
-                if renewed is not None:
-                    frame = renewed
-                    deadline, reserve = continuation_deadline(frame, fresh, latest.goal)
             environment_until = frame.stamp + NEAR_DEPTH_MAX_AGE_S
             if rolling_raw is not None:
                 until = self._rolling_raw_until(candidate, current, latest.goal, fresh, geometry, rolling_raw, now)
                 environment_until = max(environment_until, until)
                 deadline = min(environment_until, latest.goal.valid_until)
             if deadline-now <= reserve:
-                deferred('insufficient_braking_time')
-                return
-            if (current is not None and current.reason != 'global_first_leg'
+                return deferred('insufficient_braking_time')
+            if (current is not None and (current.reason != 'global_first_leg' or unbound_overlap)
                     and not self._needs_first_leg(current, latest, fresh, replace(candidate, deadline=deadline), now)):
                 deferred('current_route_renewed')
                 return
             published = self._publish(latest, (leg,), candidate.start, 'global_first_leg', deadline, self._map_revision,
                                       clearance=candidate.clearance, environment_until=environment_until,
-                                      checked_motion=fresh)
+                                      checked_motion=fresh, pose_reference_at=min(candidate.frame.stamp,
+                                                                                  candidate.data.goal.evidence_at))
             if published is False:
                 deferred('wheel_join_changed')
                 return
@@ -2006,8 +2912,13 @@ class UnifiedRoutePlanner:
                              candidate_source_cap=candidate.frame.cap, candidate_queue_ms=queue_ms,
                              publication_wall_ms=(self.clock()-started)*1000.,
                              route_revision=self._revision, available_ms=(deadline-now)*1000.,
+                             station_trimmed=trimmed is not None,
+                             station_trimmed_at_commit=final_trim is not None,
+                             shared_station_approach=trimmed is not None and leg.distance < desired[0].distance,
+                             unbound_overlap_rechecked=unbound_overlap,
+                             detached_approach_rechecked=detached_approach,
                              full_depth_cap=(rolling_raw.cap if environment_until > frame.stamp+NEAR_DEPTH_MAX_AGE_S
-                                             else None))
+                                             else None), **(timing.fields() if timing is not None else {}))
             return True
 
     def _has_reobserved_follow(self, answer, now):
@@ -2088,7 +2999,8 @@ class UnifiedRoutePlanner:
                 return
             current, contact = self._latest, self._near_contact
             pose = wheels.pose
-            if current and current.segments and _supports_remaining_route(current, goal, pose):
+            if (current and current.segments and self._route_within_wheel_margin(current, pose)
+                    and _supports_remaining_route(current, goal, pose)):
                 remaining = route_remainder(current, pose)
                 if remaining and remaining[1]:
                     active_until = self.execution_deadline(current)
@@ -2108,7 +3020,12 @@ class UnifiedRoutePlanner:
         legs = _near_goal_legs(goal, pose)
         if len(legs) != 1:
             return
-        clearance = history.for_pose(pose).clearance
+        direct_geometry = history.for_solve(pose, contact, now)
+        clearance = direct_geometry.clearance
+        if direct_geometry.retained_contact is not None and contact.blocks(pose, legs, clearance):
+            self._trace_plan('direct_route_deferred', data, history, source_cap=raw.cap,
+                             reason='near_obstacle_retained')
+            return
         reason = {'follow': 'follow_station', 'search': 'search_heading', 'align': 'edge_alignment_heading'}[goal.mode]
         path = GlobalRoute(*data.scope, 0, history.revision, pose, legs, deadline, goal.mode, reason,
                            clearance_m=clearance)
@@ -2132,18 +3049,22 @@ class UnifiedRoutePlanner:
                 self._trace_plan('direct_route_deferred', latest, reviewed, source_cap=raw.cap,
                                  reason='insufficient_braking_time')
                 return
-            if (current and current.segments and self.execution_deadline(current) > deadline
+            if (current and current.segments and self._route_within_wheel_margin(current, fresh.pose)
+                    and self.execution_deadline(current) > deadline
                     and _supports_remaining_route(current, latest.goal, fresh.pose)):
                 old_rest, offered_rest = route_remainder(current, fresh.pose), route_remainder(path, fresh.pose)
                 if (old_rest and old_rest[1] and offered_rest and offered_rest[1]
-                        and _serves_first_edge(offered_rest[1][0], old_rest[1][0],
-                                               min(current.clearance_m, clearance))):
+                        and (_serves_first_edge(offered_rest[1][0], old_rest[1][0],
+                                                min(current.clearance_m, clearance))
+                             or _keeps_rolling_prefix(current, old_rest[1][0], self.execution_deadline(current),
+                                                      replace(path, valid_until=deadline, map_revision=reviewed.revision),
+                                                      latest.goal, fresh, now))):
                     return
             # Keep any explicit speed limit on the currently offered route.
             speed_limit = current.speed_limit_rpm if current is not None else None
             if self._publish(latest, legs, pose, reason, deadline, self._map_revision,
                              clearance=clearance, environment_until=raw.stamp + MAP_VALID_S,
-                             speed_limit=speed_limit, checked_motion=fresh):
+                             speed_limit=speed_limit, checked_motion=fresh, pose_reference_at=raw.stamp):
                 self._trace_plan('direct_route_from_raw', latest, reviewed, source_cap=raw.cap,
                                  route_revision=self._revision, available_ms=(deadline-now)*1000.)
 
@@ -2153,28 +3074,63 @@ class UnifiedRoutePlanner:
         seen_replan = seen_raw = seen_motion = 0
         last_stopped_review = None
         consumed = None
+        seen_edge = seen_near = None
+
+        def edge_observation_ready():
+            route = self._latest
+            waiting = self._edge_waiting_wheels
+            return (self._near_map is not None and _renewable_follow_arc(route)
+                    and self._motion is not None and self._motion.route is route
+                    and (self._near_map is not seen_near or route is not seen_edge
+                         or (waiting is not None and waiting.ready(self._motion, self.clock()))))
+
+        def has_fresh_first_leg_depth():
+            pending = self._awaiting_first_leg_depth
+            return (pending is not None and self._local_candidate is pending[0]
+                    and self._near_map is not None and self._near_map.stamp > pending[1])
 
         def offer_ready_first_leg():
             nonlocal consumed
-            candidate = self._local_candidate
-            if candidate is not None and candidate is not consumed:
-                consumed = candidate
+            with self._cv:
+                candidate = self._local_candidate
+                if candidate is None:
+                    return False
+                if candidate is not consumed:
+                    consumed = candidate
+                    frame = None
+                elif has_fresh_first_leg_depth():
+                    frame = self._near_map
+                else:
+                    return False
+                self._awaiting_first_leg_depth = None
+            if frame is None:
                 return self._offer_first_leg(candidate)
-            return False
+            # One observation-driven retry before the next hint is ready.
+            # It cannot wake itself or extend a deadline from wall-clock time.
+            return self._commit_first_leg(candidate, self.clock(), frame) is True
 
         while True:
             with self._cv:
                 ready = self._cv.wait_for(lambda: self._stopped or self.error is not None or self._answer is not None or
                                   self._withdrawal is not None or self._obstruction is not None or
                                   self._review_result is not None or self._near_verified is not None or
+                                  edge_observation_ready() or has_fresh_first_leg_depth() or
                                   self._global_replan != seen_replan or
                                   self._raw_request != seen_raw or self._motion_review != seen_motion or
                                   (self._local_candidate is not None
                                                                   and self._local_candidate is not consumed) or
                                   (self._geometry is not None and self._geometry.revision>self._seen_map) or
                                   (self._input is not None and self._input.serial!=done), timeout=.05)
+                if self._near_contact is not None and self.clock() >= self._near_contact.expires_at:
+                    self._set_near_contact(None, "retention_elapsed")
+                    ready = True
+                edge_ready = edge_observation_ready()
+                if edge_ready:
+                    seen_edge, seen_near = self._latest, self._near_map
             if not ready:
                 continue
+            if edge_ready:
+                self._renew_checked_edge(seen_edge, seen_near)
             # The candidate can arrive *during* wait_for, alongside a slow
             # history or solver result. Service one offer on this wakeup and
             # then process ordinary work even if more near frames arrived.
@@ -2210,6 +3166,9 @@ class UnifiedRoutePlanner:
                 motion_request = self._global_replan != seen_replan
                 seen_replan = self._global_replan
                 answer, self._answer = self._answer, None
+                if answer is not None and answer.ready_at is not None:
+                    self._trace_plan('detour_dequeued', answer.job.data, answer.job.geometry,
+                                     mailbox_wait_ms=(self.clock()-answer.ready_at)*1000.)
                 new_map = geometry is not None and geometry.revision>self._seen_map
                 if new_map:
                     self._seen_map = geometry.revision
@@ -2224,7 +3183,7 @@ class UnifiedRoutePlanner:
                     continue
                 current, fence, near_contact = self._latest, self._fence, self._near_contact
                 others = tuple(r for r in self._offered if r is not current and r.revision >= self._executing
-                               and self.execution_deadline(r) > self.clock())
+                               and self.moving_deadline(r) > self.clock())
                 pose = self._measured_pose(data)
                 if pose != data.pose:
                     data = replace(data, pose=pose)
@@ -2263,12 +3222,15 @@ class UnifiedRoutePlanner:
                     if old_rest is not None:
                         prior = replace(geometry,clearance=old.clearance_m)
                         if not _clear_prefix(prior, *old_rest)[1]:
+                            if (prior.measured_grid is not None and self._edge_checked_since_gap(old)
+                                    and _clear_prefix(prior.measured_history(), *old_rest)[1]):
+                                continue  # same uncertainty, same verified edge and original deadline
                             prior_conflict = True
                             break
                         if geometry.observed:
                             with self._cv:
                                 self._refresh_evidence(old, environment_until=geometry.stamp+MAP_VALID_S)
-                rest = (route_remainder(current, pose) if self.clock() < self.execution_deadline(current)
+                rest = (route_remainder(current, pose) if self.clock() < self.moving_deadline(current)
                         or current.orderly_hold else None)
                 if rest is None and prior_conflict:
                     with self._cv:
@@ -2282,6 +3244,14 @@ class UnifiedRoutePlanner:
                     start, legs = rest
                     updated = geometry.for_pose(start, current.clearance_m)
                     prefix, clear = _clear_prefix(updated, start, legs)
+                    refresh = geometry.observed
+                    if ((not clear or updated.clearance < current.clearance_m)
+                            and updated.measured_grid is not None and self._edge_checked_since_gap(current)):
+                        # A later fusion of the same old margin cannot withdraw or
+                        # tighten a checked first edge. A newly measured hit still can.
+                        actual = updated.measured_history().for_pose(start, current.clearance_m)
+                        prefix, clear = _clear_prefix(actual, start, legs)
+                        updated, refresh = actual, False
                     # Only narrow the tracking tolerance if the actual car
                     # can still join under that same corner-displacement bound.
                     if updated.clearance < current.clearance_m:
@@ -2293,11 +3263,11 @@ class UnifiedRoutePlanner:
                                 and self._obstruction is None
                                     and self._physical_epoch == data.scope[1]):
                                 self._publish(data, prefix, start, 'measured_route_limit',
-                                              self.execution_deadline(current), geometry.revision, restrict=True,
+                                              min(self.moving_deadline(current), geometry.stamp + MAP_VALID_S), geometry.revision, restrict=True,
                                               clearance=updated.clearance, speed_limit=current.speed_limit_rpm,
                                               basis=current)
                                 fence = self._fence
-                    elif geometry.observed:
+                    elif refresh:
                         with self._cv:
                             if self._latest is current and self._geometry is geometry and self._obstruction is None:
                                 self._refresh_evidence(current, environment_until=geometry.stamp+MAP_VALID_S)
@@ -2321,9 +3291,18 @@ class UnifiedRoutePlanner:
                     self._trace_plan("discarded", answer.job.data, answer.job.geometry,
                                      reason="target_unavailable")
                 continue
+            if answer is not None and answer.ready_at is not None:
+                self._trace_plan('detour_review_started', answer.job.data, geometry,
+                                 since_ready_ms=(self.clock()-answer.ready_at)*1000.)
             if answer and self._offer_reobserved_follow(answer):
                 # Queue the new observation's tail in the same iteration.
                 new_input = True
+                answer = None
+            if answer and answer.reason == 'wheel_gap_local_review':
+                # No new measured collision. Leave the active edge in place while
+                # the fresh depth worker checks the next local sweep and braking.
+                self._trace_plan("waiting", answer.job.data, geometry, reason=answer.reason)
+                self._near_ready.set()
                 answer = None
             if answer:
                 now = self.clock()
@@ -2339,7 +3318,7 @@ class UnifiedRoutePlanner:
                     # Residual rotation can carry the axle outside a previously
                     # checked pivot. Keep the world heading and sweep a new pivot
                     # around the measured axle, including new views at publication.
-                    job = replace(job, data=data, geometry=geometry.for_pose(data.pose))
+                    job = replace(job, data=data, geometry=geometry.for_solve(data.pose, near_contact, now))
                     legs, reason, destination = _heading_route(goal, data.pose, job.geometry)
                     answer = _Answer(job, legs, reason, destination)
                 extends_first = False
@@ -2377,6 +3356,13 @@ class UnifiedRoutePlanner:
                             offer_first_leg=offer_ready_first_leg if legs else None,
                     ) as (blocked, reviewed, wheels):
                         latest = self._latest
+                        contact = job.geometry.retained_contact
+                        # A stale negative or truncated answer cannot reinstate
+                        # a stop after its witness was cleared or replaced.
+                        if (contact is not None and (not legs or reason in
+                                ('measured_route_limit', 'search_sweep_blocked', 'edge_alignment_blocked'))
+                                and (self._near_contact is not contact or self.clock() >= contact.expires_at)):
+                            blocked = 'solve_contact_changed'
                         compatible = (not blocked and self.clock() < deadline and self._input.goal is not None
                                       and self.clock() < self._input.goal.valid_until
                                       and (latest is None or (latest is current and extends_first)
@@ -2384,10 +3370,13 @@ class UnifiedRoutePlanner:
                                       and _same_destination(job.data.goal, self._input.goal, self._input.pose))
                         if compatible:
                             deadline = min(deadline, self._input.goal.valid_until)
+                            if pending_path.valid_until != deadline or pending_path.map_revision != reviewed.revision:
+                                pending_path = replace(pending_path, valid_until=deadline, map_revision=reviewed.revision)
                             # A failed solve is not a withdrawal of a separate valid path.
                             old = self._latest
                             join_pose = self._measured_pose(self._input)
                             old_rest = (route_remainder(old, join_pose) if old and old.segments and
+                                        self._route_within_wheel_margin(old, join_pose) and
                                         self.clock() < self.execution_deadline(old) else None)
                             live_path = old_rest is not None and bool(old_rest[1])
                             orderly_hold = clear and not legs and reason == "following_distance"
@@ -2409,10 +3398,16 @@ class UnifiedRoutePlanner:
                                 skip = "arrival_no_longer_current"
                             elif legs and deadline-self.clock() <= MIN_MOVING_ROUTE_LEASE_S:
                                 skip = "insufficient_route_lifetime"
+                            publish_data = self._input if extends_first else job.data
+                            if skip is None and _unsupported_follow_turn(publish_data.goal, job.data.pose, legs):
+                                # The checked route lost its translating exit. A wheel retry
+                                # on these identical inputs cannot restore the geometry.
+                                skip = 'turn_has_no_checked_departure'
                             if skip is None and self._publish(
-                                    self._input if extends_first else job.data, legs, job.data.pose, reason,
+                                    publish_data, legs, job.data.pose, reason,
                                     deadline, reviewed.revision, restrict=restrict, clearance=job.geometry.clearance,
-                                    checked_motion=wheels) is False:
+                                    checked_motion=wheels, pose_reference_at=min(job.geometry.stamp,
+                                                                                 job.data.goal.evidence_at)) is False:
                                 skip = 'wheel_join_changed'
                                 new_input = True
                             if skip is None:
@@ -2474,24 +3469,32 @@ class UnifiedRoutePlanner:
                 if now >= goal.valid_until:
                     self._trace_plan("waiting", data, current_map, reason="target_expired")
                     continue
-                raw, fence = self._raw_frame, self._fence
-            self._offer_direct_from_raw(data, current_map, raw, fence, offer_ready_first_leg)
-            if self.clock() >= current_map.stamp + MAP_VALID_S:
+                raw, fence, contact = self._raw_frame, self._fence, self._near_contact
+            # Let the independent solver use the current observation while the
+            # publisher checks live depth. A long raw sweep can outlast this
+            # map or span several target updates. Publication still checks the
+            # current person, evidence, restriction fence and measured wheels.
+            if queue_solve and now < current_map.stamp + MAP_VALID_S:
+                job_geometry = current_map.for_solve(data.pose, contact, now)
+                with self._cv:
+                    queued_at = self.clock()
+                    if (self._input is latest and self._geometry is current_map and self._physical_epoch == data.scope[1]
+                            and self._withdrawal is None and self._obstruction is None
+                            and self._near_contact is contact and self._fence == fence
+                            and queued_at < min(current_map.stamp + MAP_VALID_S, goal.valid_until)):
+                        self._trace_plan("queued", data, job_geometry,
+                                         replaced=self._job.data.serial if self._job else None)
+                        self._job = _Job(data, job_geometry, fence, tuple(visited), queued_at)
+                        self._cv.notify_all()
+            elif now >= current_map.stamp + MAP_VALID_S:
                 self._trace_plan("waiting", data, current_map, reason="map_expired")
-                continue
-            if not queue_solve:
-                continue
-            job_geometry = current_map.for_pose(data.pose)
-            with self._cv:
-                if (self._input is latest and self._geometry is current_map and self._physical_epoch == data.scope[1]
-                        and self._withdrawal is None and self._obstruction is None):
-                    self._trace_plan("queued", data, job_geometry,
-                                     replaced=self._job.data.serial if self._job else None)
-                    self._job = _Job(data,job_geometry,self._fence,tuple(visited),self.clock())
-                    self._cv.notify_all()
+            self._offer_direct_from_raw(data, current_map, raw, fence, offer_ready_first_leg)
 
     def _offer_answer(self, answer, timeout=0.):
         job = answer.job
+        detour = (not answer.preliminary and len(answer.legs) >= 2 and not answer.legs[0].distance
+                  and answer.legs[1].distance > 0. and answer.reason in ('follow_station', 'obstacle_detour'))
+        offered_at = self.clock() if detour and self.trace is not None else None
         if answer.legs:
             with self._cv:
                 if self._stopped or self._scope != job.data.scope or self._generation != job.data.generation:
@@ -2514,6 +3517,12 @@ class UnifiedRoutePlanner:
                 self._cv.wait_for(lambda: self._answer is None or not valid(), timeout=timeout)
             if self._answer is not None or not valid():
                 return False
+            if offered_at is not None:
+                ready_at = self.clock()
+                answer = replace(answer, ready_at=ready_at)
+                self._trace_plan('detour_ready', job.data, job.geometry,
+                                 before_mailbox_ms=(ready_at-offered_at)*1000.,
+                                 checked_windows=len(answer.checked_windows))
             self._answer = answer
             self._cv.notify_all()
             return True

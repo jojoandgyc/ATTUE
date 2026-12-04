@@ -1,5 +1,6 @@
 """Production wiring for the single map route, independent of the motor clock."""
 import math
+from dataclasses import asdict
 from pathlib import Path
 import threading
 import time
@@ -16,6 +17,7 @@ from .perception import RESOLUTION, _MIN_DEPTH_MM, _MAX_DEPTH_MM, camera_geometr
 from .planner import Pose
 from .start_area import StartArea
 from .swept_geometry import MEASURED_BODY
+from .unified_continuation import NEAR_DEPTH_MAX_AGE_S
 from .unified_routes import RouteMap, UnifiedRoutePlanner
 from .unified_world import UnifiedWorld
 
@@ -29,19 +31,22 @@ class UnifiedNavigation:
         self.world = UnifiedWorld(wheel_model, follow_distance=follow_distance,
                                   camera_xy=(mount["camera_x_m"], mount["camera_y_m"]))
         self.run_id = uuid4().hex
-        self.routes = UnifiedRoutePlanner(on_route=self._published, clock=clock, trace=self._route_trace)
+        self.routes = UnifiedRoutePlanner(on_route=self._published, clock=clock, trace=self._route_trace,
+                                         wheel_world=self.world)
         self.start_area = StartArea(start_clear_m, MEASURED_BODY)
         self.moved = threading.Event()
         self.quit = threading.Event()
         self._pose_ready = threading.Event()
         self.error = self.thread = None
-        self.motor_floor = self._applied_fault = -math.inf
+        self.motor_floor = self._coordinate_fault = self._applied_fault = -math.inf
         self._scope = self._last_submission = None
         self._waiting_person = None
+        self._waiting_near = None
+        self._waiting_near_lock = threading.Lock()
         self._depth_missing = False
         self._last_goal_event = None
         self._pose_missing = False
-        self._gate_boundary = -math.inf
+        self._gate_boundary = None
         self._last_route_at = -math.inf
         self._motion_route_published = False
         self.pointcloud = pointcloud
@@ -55,7 +60,13 @@ class UnifiedNavigation:
                                     prepare_write_snapshot=contact_trace, on_prepared_grid=self._deliver_depth,
                                     on_near_grid=self._deliver_near_depth,
                                     wait_for_grid_slot=self.routes.wait_for_map_slot)
-        self.mapper.set_on_ready(self.frontend.updated.set)
+        self.mapper.set_on_ready(self._visual_ready)
+
+    def _visual_ready(self):
+        # A measured wheel pair can arrive before the next navigation tick.
+        # Retain the mapper's published observation on its own thread.
+        self.world.remember_gap_visual(self.mapper.latest())
+        self.frontend.updated.set()
 
     def start(self):
         if self.recorder:
@@ -82,7 +93,7 @@ class UnifiedNavigation:
     def feedback(self, row):
         self.hub.wheel(row, accepted=True)
         observation = None
-        if self._applied_fault == self.motor_floor:
+        if self._applied_fault == self._coordinate_fault:
             observation = self.world.update_wheels(
                 ((row["timestamp"], row["left_rpm"], row["right_rpm"], True),), return_latest_pose=True)
         if row["left_rpm"] or row["right_rpm"]:
@@ -93,8 +104,29 @@ class UnifiedNavigation:
 
     def invalidate_wheels(self, stamp):
         # Single motor-owner write. The token changes immediately even if map work is in flight.
+        self._coordinate_fault = max(stamp, self._coordinate_fault)
         self.motor_floor = max(stamp, self.motor_floor)
         self.frontend.updated.set()
+
+    def fence_verified_stop(self, route, cancelled_at, verified_at, zero_feedback, rpm_limit):
+        """Retire pre-STOP commands while retaining a fully measured axle trajectory."""
+        session, epoch, hazard = self.motion_scope(verified_at)
+        retained = False
+        if (hazard is None and (session, epoch) == (route.session_id, route.epoch)
+                and self._applied_fault == self._coordinate_fault and len(zero_feedback) == 2):
+            # Only the single RTU owner publishes this coast history, after
+            # both final STOP samples have passed wire validation.
+            coast = tuple(row for row in self.hub.execution_wheel_history() if row[0] > cancelled_at)
+            zeros = tuple((row["timestamp"], row["left_rpm"], row["right_rpm"], True)
+                          for row in zero_feedback)
+            retained = self.world.integrate_guarded_stop(epoch, cancelled_at, verified_at,
+                                                        coast + zeros, rpm_limit)
+        if retained:
+            self.motor_floor = max(verified_at, self.motor_floor)
+            self.frontend.updated.set()
+        else:
+            self.invalidate_wheels(verified_at)
+        return retained
 
     def _session(self, gate_floor, fault):
         return f"{self.run_id}/{float(gate_floor).hex()}/{float(fault).hex()}"
@@ -113,6 +145,7 @@ class UnifiedNavigation:
                       restriction_revision=route.restriction_revision, epoch=route.epoch,
                       session=route.session_id, mode=route.mode, reason=route.reason,
                       cap=route.source_cap, source_exposure=route.source_stamp, issued_at=self._last_route_at,
+                      pose_reference_at=route.pose_reference_at,
                       valid_until=route.valid_until, speed_limit_rpm=route.speed_limit_rpm,
                       start=(route.start.x,route.start.y,route.start.yaw),
                       segments=[(s.distance,s.angle) for s in route.segments])
@@ -120,10 +153,10 @@ class UnifiedNavigation:
     def _route_trace(self, event, *, phase, t, **fields):
         # Trace the first route and gaps in publication without putting a
         # per-frame diagnostic burden on a healthy run.
-        if (not self._motion_route_published or t-self._last_route_at >= .8
+        if (event == "attue_near_contact" or not self._motion_route_published or t-self._last_route_at >= .8
                 or phase in ("discarded", "ignored", "continuation", "continuation_waiting",
-                             "local_evidence", "near_check_timing", "first_leg_published",
-                             "direct_route_from_raw")
+                             "local_evidence", "near_check_timing", "straight_cruise_review", "first_leg_published",
+                             "direct_route_from_raw", "rolling_edge_renewed", "rolling_edge_waiting_wheels")
                 or (phase == "global_remainder_review" and fields.get("published"))
                 or event == "attue_route_map" and fields.get("age_ms", 0) >= 500):
             self.log.emit(event, phase=phase, t=t, **fields)
@@ -151,11 +184,41 @@ class UnifiedNavigation:
         if epoch is None or epoch[0] != packet.camera_generation or stamp <= self.motor_floor:
             return
         pose = self.world.pose_at(stamp, epoch=epoch)
-        if pose is None:
-            return
-        grid, static, dynamic, _ = packet.prepared_layers
         if not self._has_source_depth(packet):
             return
+        if pose is None:
+            if 0. <= self.clock()-stamp < NEAR_DEPTH_MAX_AGE_S:
+                with self._waiting_near_lock:
+                    pending = self._waiting_near
+                    if epoch == self.world.epoch and (pending is None or pending[0] != epoch
+                                                       or pending[1].depth_exposure_s < stamp):
+                        self._waiting_near = epoch, packet
+                self.frontend.updated.set()
+            return
+        self._publish_near_depth(packet, epoch, pose)
+
+    def _retry_near_depth(self, epoch):
+        with self._waiting_near_lock:
+            pending = self._waiting_near
+        if pending is None:
+            return
+        scope, packet = pending
+        stamp = packet.depth_exposure_s
+        usable = (scope == epoch and stamp > self.motor_floor
+                  and 0. <= self.clock()-stamp < NEAR_DEPTH_MAX_AGE_S)
+        pose = self.world.pose_at(stamp, epoch=scope) if usable else None
+        if usable and pose is None:
+            return
+        with self._waiting_near_lock:
+            if self._waiting_near is not pending:
+                return
+            self._waiting_near = None
+        if pose is not None:
+            self._publish_near_depth(packet, scope, pose)
+
+    def _publish_near_depth(self, packet, epoch, pose):
+        grid, static, dynamic, _ = packet.prepared_layers
+        stamp = packet.depth_exposure_s
         projection_cpu = next((cpu for phase, cpu, _ in getattr(packet, "grid_timings", ())
                                if phase == "projection"), None)
         self.routes.submit_near_map(RouteMap(grid, ORIGIN, RESOLUTION, pose, stamp, packet.cap,
@@ -220,7 +283,8 @@ class UnifiedNavigation:
             depth_view = (depth, camera_geometry(packet.binding, depth.shape), self.mount)
         return RouteMap(grid, ORIGIN, RESOLUTION, pose, stamp, packet.cap, static=static,
                         dynamic=dynamic, source_depth_valid=True,
-                        person_edges=getattr(packet, "person_edge_evidence", None), edge_depth=depth_view)
+                        person_edges=getattr(packet, "person_edge_evidence", None), edge_depth=depth_view,
+                        measured_cells=packet.prepared_layers[0] if added else None)
 
     def step(self):
         batch = self.frontend.poll()
@@ -230,17 +294,26 @@ class UnifiedNavigation:
             return
         self.world.set_generation(generation)
         fault = self.motor_floor
-        if fault > self._applied_fault:
-            self.world.invalidate_motion(fault)
-            self._applied_fault = fault
-        if gate_floor != self._gate_boundary:
+        coordinate_fault = self._coordinate_fault
+        if coordinate_fault > self._applied_fault:
+            self.world.invalidate_motion(coordinate_fault)
+            self._applied_fault = coordinate_fault
+        if (gate_floor, fault) != self._gate_boundary:
             self.world.clear_target()
             self._waiting_person = None
-            self._gate_boundary = gate_floor
+            self._gate_boundary = (gate_floor, fault)
         owner, loss, sensor_tf, bearing = self.hub.map_navigation_inputs(self.world.metric_owner)
         self.world.update_imu(batch.imu, sensor_tf)
+        visual = self.mapper.latest()
+        # An already delivered independent visual observation can bracket a
+        # delayed wheel sample, even before its own pose can be interpolated.
+        if visual is not None and batch.wheels:
+            self.world.remember_gap_visual(visual)
         self.world.update_wheels(batch.wheels)
-        self.world.update_visual(self.mapper.latest())
+        self.world.update_visual(visual)
+        for decision in self.world.drain_wheel_gap_decisions():
+            self.log.emit("attue_wheel_gap", **asdict(decision),
+                          interval_ms=round((decision.end_s-decision.start_s)*1000., 3))
         self._pose_ready.set()
         floor = max(gate_floor, fault)
         people = batch.people
@@ -317,6 +390,7 @@ class UnifiedNavigation:
                 self._last_goal_event, self._scope = key, scope
         # The live depth worker delivers directly. Replays can supply prepared
         # packets in their batch using exactly the same metric-map entry.
+        self._retry_near_depth(epoch)
         for packet in batch.frames:
             self._deliver_depth(packet)
 

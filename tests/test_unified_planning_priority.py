@@ -71,19 +71,24 @@ def test_approach_before_side_turn_preserves_a_checked_exit(side, contact_x, for
         assert legs[0].distance == 0. and abs(legs[0].angle) > math.radians(30.)
 
 
-def test_front_camera_can_get_a_better_view_by_pivoting_about_the_rear_axle():
+@pytest.mark.parametrize('camera_xy', [(1., -.3), (0., 0.)])
+def test_clear_approach_before_pivot_depends_on_route_progress(camera_xy):
     geometry = _MapHistory(.1).update(frame(), SCOPE, 1)
-    target = replace(goal(), target_xy=(3., 1.03), camera_xy=(1., -.3))
+    target = replace(goal(), target_xy=(3., 1.03), camera_xy=camera_xy)
     turn = math.radians(42.)
     alternate = (Segment(0., turn), Segment(1.4, 0.))
     end = alternate[1].advance(alternate[0].advance(START))
     route = dict(ideal_prefix=(Segment(.25, .15),), alternate=alternate, xy=(end.x, end.y), heading=end.yaw)
 
-    # From the offset camera the turn reduces the error from 33.6 to 26.1
-    # degrees. From the axle the very same turn increases it from 19 to 23.
-    assert _approach_before_side_turn(geometry, START, target, **route) == alternate
-    axle_view = replace(target, camera_xy=(0., 0.))
-    assert _approach_before_side_turn(geometry, START, axle_view, **route)[0].distance > 0.
+    # The pivot improves the camera bearing in only one of the two mounts.
+    # Both can make the same forward progress and still reach the checked exit.
+    chosen = _approach_before_side_turn(geometry, START, target, **route)
+    assert chosen[0] == route['ideal_prefix'][0]
+    assert _path_clear(geometry, START, chosen)
+    actual = START
+    for leg in chosen:
+        actual = leg.advance(actual)
+    assert (actual.x, actual.y, actual.yaw) == pytest.approx((end.x, end.y, end.yaw))
 
 
 def test_local_hint_can_accelerate_a_complete_globally_checked_solution():

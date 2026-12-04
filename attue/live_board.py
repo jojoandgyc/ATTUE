@@ -137,9 +137,12 @@ class BoardConfig:
 
 def navigation_settings(mode):
     if mode == "unified":
+        from .unified_execution import FORWARD_CRUISE_RPM
         from .unified_routes import DETOUR_BUDGET_S, HISTORY_FUSION_INTERVAL_S, MAP_VALID_S
 
         return dict(navigation_mode=mode, global_route_only=True, body_follow_enabled=False,
+                    forward_cruise_rpm=FORWARD_CRUISE_RPM, forward_follow_accel_scale=1.25,
+                    rollback_history_policy="verified_coast_for_coordinates_v2",
                     navigation_frame="unified_odometry", route_decision_policy="map_global_route",
                     motion_handoff_policy="versioned_route_progress", motion_continuity_policy="follow_remaining_geometry",
                     exploration_after_loss_s=10., route_search_enabled=True,
@@ -152,6 +155,8 @@ def navigation_settings(mode):
                     motion_admission_min_window_ms=None)
     from .live_control import CONTINUITY_POLICY, PAIR_ADMISSION_WINDOW_S
     return dict(navigation_mode=mode, global_route_only=False, body_follow_enabled=True,
+                forward_cruise_rpm=None, forward_follow_accel_scale=1.,
+                rollback_history_policy="verified_coast_for_depth_only_v1",
                 navigation_frame="local_odometry", route_decision_policy="on_new_evidence",
                 motion_handoff_policy="checked_window_and_clean_cancel_v2", motion_continuity_policy=CONTINUITY_POLICY,
                 exploration_after_loss_s=None, route_search_enabled=False,
@@ -212,13 +217,13 @@ def preflight(root, *, ir_stop_enabled=True):
                                         requires_acknowledged_motion=True,stop_mode="emergency"),
                 ir_stop_enabled=sensor.ir_enable,
                 models=[detector.model_path,reid.model_path,gesture.model_path],control_hz=1./CONTROL_PERIOD_S,pilot_max_rpm=24,
+                acceleration_rpm_s=cfg.acceleration_rpm_s, deceleration_rpm_s=cfg.deceleration_rpm_s,
                 spatial_frame_policy=SPATIAL_POLICY,route_decision_max_hz=None,
                 resilience_policy=RESILIENCE_POLICY,motor_link_recovery_deadline_s=LINK_RECOVERY_S,
                 motor_link_recovery_max_in_window=MAX_LINK_RECOVERIES,
                 motor_link_recovery_rate_window_s=LINK_RECOVERY_RATE_WINDOW_S,
                 driver_feedback_recovery_window_s=cfg.motor_feedback_recovery_window_sec,
                 speed_pair_min_interval_ms=round(SPEED_PAIR_MIN_INTERVAL_S*1000),
-                rollback_history_policy="verified_coast_for_depth_only_v1",
                 map_near_filter_policy=MAP_NEAR_POLICY,map_near_filter_z_mm=NEAR_MM,
                 map_near_filter_min_peers=MIN_PEERS,map_near_filter_peer_delta_mm=PEER_DELTA_MM,
                 map_near_min_repeat_s=MIN_REPEAT_SPAN_S,map_near_repeat_window_s=REPEAT_WINDOW_S,
@@ -610,6 +615,9 @@ def clocked_loop(executor, sensors, stop, errors, log, *, duration=0., clock=tim
             executor.last_write=clock()
         if ran_control:
             due=max(due+CONTROL_PERIOD_S,clock())
+            retry_at = getattr(executor, "paced_transition_at", None)
+            if retry_at is not None:
+                due = min(due, retry_at)
         stop.wait(max(0.,min(due,feedback_due)-clock()))
     elapsed=clock()-start
     if not stop.is_set() and duration and elapsed>=duration:
@@ -806,8 +814,11 @@ def run_board(root,config,duration,start_clear_m=0.,*,exploration=False):
                                         visual_trace=config.info.get("visual_trace",False),
                                         contact_trace=config.info.get("contact_trace",False))
                 executor_type = UnifiedExecutor
+                executor_options = dict(forward_cruise_rpm=config.info.get("forward_cruise_rpm"),
+                                        forward_follow_accel_scale=config.info.get("forward_follow_accel_scale", 1.))
             else:
                 executor_type = Executor
+                executor_options = {}
                 explorer=None
                 if exploration:
                     from .exploration_runtime import ExplorationWorker
@@ -847,7 +858,7 @@ def run_board(root,config,duration,start_clear_m=0.,*,exploration=False):
                 else:
                     motor=BoardMotor(config.parser)
                 executor=executor_type(motor,config.model,config.controller,nav,log,stop,MotionIntent,motion_since,
-                                  motion_attempted=nav.motion_attempted)
+                                  motion_attempted=nav.motion_attempted, **executor_options)
                 executor.cancel_error=MotionWriteCancelled
                 motor.motion_guard=lambda intent: guarded_motion_check(executor,intent)
                 motor.motion_pair_guard=lambda intent: guarded_motion_check(executor,intent,pair_start=True)
@@ -855,7 +866,11 @@ def run_board(root,config,duration,start_clear_m=0.,*,exploration=False):
                 attempted=True
                 motor.open()
                 opened=True
-                log.emit("attue_start",config=config.info)
+                # open() has already read the hardware ramp when diagnostics are enabled.
+                # Capture that readback alongside the separate software slew settings.
+                ramp = getattr(getattr(motor, "backend", None), "ramp_diagnostics", None)
+                log.emit("attue_start", config=config.info,
+                         driver_ramp_readback=dict(ramp) if isinstance(ramp, dict) else None)
                 exit_reason=clocked_loop(executor,sensors,stop,SimpleNamespace(cancel=MotionWriteCancelled,
                              feedback=MotorFeedbackRecovering),log,duration=duration) or 'stop_requested'
         except BaseException as exc:

@@ -93,11 +93,39 @@ def sweep_steps(distance, angle):
     return max(1, math.ceil(abs(angle)/.09), math.ceil(abs(distance)/.055))
 
 
+def sweep_world_bounds(sweeps, clearance):
+    """World AABB enclosing the continuous chassis and wheel-stop sweeps."""
+    if not sweeps:
+        return None
+    xmin = ymin = math.inf
+    xmax = ymax = -math.inf
+    for start, arc in sweeps:
+        # For each chassis corner, an arc of at most pi radians lies in
+        # its chord's bounding box enlarged by its maximum sagitta.
+        steps = sweep_steps(arc.distance, arc.angle)
+        pad = clearance + 1.e-8
+        if arc.angle:
+            pad += 2.*(abs(arc.distance/arc.angle)+MEASURED_BODY.radius)*math.sin(arc.angle/(4.*steps))**2
+        if abs(arc.angle) > math.pi:
+            pad += abs(arc.distance) + 2.*MEASURED_BODY.radius
+        elif arc.angle:
+            pad += 2.*(abs(arc.distance/arc.angle)+MEASURED_BODY.radius)*math.sin(arc.angle/4.)**2
+        for at in (start, arc.advance(start)):
+            c, sn = math.cos(at.yaw), math.sin(at.yaw)
+            for dx in (-MEASURED_BODY.rear, MEASURED_BODY.front):
+                for dy in (-MEASURED_BODY.width/2., MEASURED_BODY.width/2.):
+                    x, y = at.x + c*dx - sn*dy, at.y + sn*dx + c*dy
+                    xmin, ymin = min(xmin, x-pad), min(ymin, y-pad)
+                    xmax, ymax = max(xmax, x+pad), max(ymax, y+pad)
+    return xmin, ymin, xmax, ymax
+
+
 def first_contact(cell_patch,shape,origin,resolution,pose,v,w,seconds,*,clearance=0.,
-                  newly_swept=False, inspect_visible_portion=False):
+                  newly_swept=False, inspect_visible_portion=False, newly_swept_start_body=None):
     """Return (row, column, step, steps, pad), or an out-of-bounds reason.
 
-    The caller defines occupied evidence independently of the geometry.
+    For coverage checks, newly_swept_start_body is the footprint to exclude
+    at the exposure-time axle origin. Collision checks use the full sweep.
     """
     if (not all(map(math.isfinite,(*pose,v,w,seconds,clearance,resolution)))
             or min(seconds,clearance)<0 or resolution<=0):
@@ -105,9 +133,20 @@ def first_contact(cell_patch,shape,origin,resolution,pose,v,w,seconds,*,clearanc
     ox,oy=origin
     res=resolution
     steps=sweep_steps(v*seconds,w*seconds)
+    start_body = MEASURED_BODY if newly_swept_start_body is None else newly_swept_start_body
     outside = False
-    vertices_by_step = _arc_vertices(Pose(*pose), Segment(v*seconds,w*seconds),
-                                     steps, MEASURED_BODY, clearance)
+    start, arc = Pose(*pose), Segment(v*seconds, w*seconds)
+    if steps >= 4:
+        # One empty, entirely in-bounds patch proves every substep empty.
+        # For a boundary or a possible hit, preserve the first exact witness.
+        xmin, ymin, xmax, ymax = sweep_world_bounds(((start, arc),), clearance)
+        c0, c1 = math.floor((xmin-ox)/res-1e-9), math.floor((xmax-ox)/res+1e-9)+1
+        r0, r1 = math.floor((ymin-oy)/res-1e-9), math.floor((ymax-oy)/res+1e-9)+1
+        if 0 <= c0 < c1 <= shape[1] and 0 <= r0 < r1 <= shape[0] and (c1-c0)*(r1-r0) <= 16384:
+            candidates = cell_patch(r0, r1, c0, c1)
+            if candidates is None or not np.any(candidates):
+                return None
+    vertices_by_step = _arc_vertices(start, arc, steps, MEASURED_BODY, clearance)
     for step,(_,vertices,pad) in enumerate(vertices_by_step,1):
         # The extrema of the eight corners and of their convex hull coincide.
         # Only construct the hull if this raster patch actually contains evidence.
@@ -135,7 +174,7 @@ def first_contact(cell_patch,shape,origin,resolution,pose,v,w,seconds,*,clearanc
                 # Unknown is a coverage question: mere contact with the
                 # boundary does not enter it. Measured obstacles below retain
                 # their conservative closed-cell intersection test.
-                intersects=outside_start(hull,pad,x,x+res,y,y+res,MEASURED_BODY)
+                intersects=outside_start(hull,pad,x,x+res,y,y+res,start_body)
             else:
                 intersects=_intersects(hull,pad,x,x+res,y,y+res,True)
             hits=np.flatnonzero(intersects)

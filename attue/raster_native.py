@@ -1,19 +1,28 @@
 """Optional native raster kernel. The library has no Python or NumPy ABI dependency."""
 import ctypes
+import math
 from pathlib import Path
 
 import numpy as np
 
 
+def _array(dtype):
+    return np.ctypeslib.ndpointer(dtype=dtype, flags=("C_CONTIGUOUS", "ALIGNED"))
+
+
 def _load():
     try:
         lib = ctypes.CDLL(str(Path(__file__).with_name("_raster_v1.so")))
-        function = lib.attue_raster_v3
-    except (AttributeError, OSError):
+    except OSError:
         return None
-    def array(dtype):
-        return np.ctypeslib.ndpointer(dtype=dtype, flags=("C_CONTIGUOUS", "ALIGNED"))
-    doubles, integers, flags, codes = (array(t) for t in (np.float64, np.int32, np.bool_, np.int8))
+    return lib
+
+
+def _raster_kernel(lib):
+    function = getattr(lib, "attue_raster_v3", None)
+    if function is None:
+        return None
+    doubles, integers, flags, codes = (_array(t) for t in (np.float64, np.int32, np.bool_, np.int8))
     function.argtypes = [ctypes.c_int]*5 + [
         doubles, doubles, doubles, doubles, doubles, integers, doubles,
         flags, flags, integers, doubles, codes, codes, flags, flags,
@@ -22,7 +31,60 @@ def _load():
     return function
 
 
-kernel = _load()
+_lib = _load()
+kernel = _raster_kernel(_lib)
+history_kernel = getattr(_lib, "attue_project_history_v1", None)
+if history_kernel is not None:
+    history_kernel.argtypes = ([ctypes.c_int]*3 + [ctypes.c_size_t] + [ctypes.c_double]*3
+                               + [_array(np.float64)]*2 + [_array(np.int8)]*4)
+    history_kernel.restype = None
+
+floor_kernel = getattr(_lib, "attue_conservative_floor_v1", None)
+if floor_kernel is not None:
+    floor_kernel.argtypes = ([ctypes.c_int]*2 + [ctypes.c_size_t] + [ctypes.c_double]*2
+                             + [_array(np.int8)] + [_array(np.float64)]*2 + [_array(np.int8)])
+    floor_kernel.restype = ctypes.c_int
+
+
+def conservative_floor(codes, u, v, yaw):
+    """Reproject a categorical floor grid, requiring full coverage to report free."""
+    source = np.ascontiguousarray(codes, dtype=np.int8)
+    u, v = np.asarray(u, dtype=np.float64), np.asarray(v, dtype=np.float64)
+    if (source.ndim != 2 or not min(source.shape) or max(source.shape) > np.iinfo(np.int32).max
+            or u.shape != v.shape or not math.isfinite(yaw)):
+        raise ValueError("invalid floor projection geometry")
+    if floor_kernel is None:
+        from .history_map import _in_frame, _resample
+        if not (np.isfinite(u).all() and np.isfinite(v).all()):
+            raise ValueError("non-finite floor projection coordinate")
+        return _resample(lambda i, j: _in_frame(source, i, j), u, v, yaw, conservative_free=True)
+    output = np.empty(u.shape, dtype=np.int8)
+    status = floor_kernel(*source.shape, u.size, math.cos(yaw), math.sin(yaw), source,
+                          np.ascontiguousarray(u), np.ascontiguousarray(v), output)
+    if status != 0:
+        raise ValueError("non-finite floor projection coordinate")
+    return output
+
+
+def project_history(sources, u, v, cosine, sine, cancelled):
+    """Reproject one or two equal-sized layers in bounded, interruptible chunks."""
+    u_flat = np.ascontiguousarray(u, dtype=np.float64).ravel()
+    v_flat = np.ascontiguousarray(v, dtype=np.float64).ravel()
+    if u.shape != v.shape or not 1 <= len(sources) <= 2 or any(
+            src.ndim != 2 or src.shape != sources[0].shape for src in sources):
+        raise ValueError("inconsistent history projection buffers")
+    first, last = (np.ascontiguousarray(src, dtype=np.int8) for src in (sources[0], sources[-1]))
+    outputs = [np.empty(u.shape, dtype=np.int8) for _ in sources]
+    out_first, out_last = outputs[0].ravel(), outputs[-1].ravel()
+    radius = (1 + abs(cosine) + abs(sine))/2 - 1e-9
+    chunk = 8192 if cancelled is not None else max(1, u.size)
+    for start in range(0, u.size, chunk):
+        if cancelled is not None and cancelled():
+            return None
+        part = slice(start, min(start + chunk, u.size))
+        history_kernel(*first.shape, len(sources), part.stop-start, cosine, sine, radius,
+                       u_flat[part], v_flat[part], first, last, out_first[part], out_last[part])
+    return outputs
 
 
 def raster(local, z, uv, ray_bins, boxes, person, witness, cell_bins, cell_dist, limits):

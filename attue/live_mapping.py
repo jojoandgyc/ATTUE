@@ -264,6 +264,46 @@ def _box_windows(boxes, geom, pixel_bounds):
             yield box,(left,top,right,bottom),window
 
 
+def _defer_quantized_floor_cells(static, local, z, classified, camera_height, floor_top, below, floor_limit):
+    """At the lower sensor edge, keep isolated threshold crossings in the current grid."""
+    height = local[..., 2]
+    h, distance = height[-1], z[-1]
+    measured = ((h > floor_top) & (distance >= pc._MIN_DEPTH_MM*.001)
+                & (distance <= floor_limit) & ~classified[-1])
+    if not measured.any():
+        return
+    # Each integer depth sample has a half-millimetre quantization interval.
+    # The vertical component of its ray is (height - camera height) / Z.
+    overlaps_floor = (h-floor_top)*distance <= abs(h-camera_height)*.0005
+    cols = np.flatnonzero(measured & overlaps_floor)
+    if not len(cols):
+        return
+    rows = np.full_like(cols, z.shape[0]-1)
+    floor_votes = np.zeros(len(rows), np.uint8)
+    raised_neighbour = np.zeros(len(rows), bool)
+    for dy, dx in ((-1, 0), (0, -1), (0, 1)):
+        i, j = rows+dy, cols+dx
+        inside = (i >= 0) & (j >= 0) & (i < z.shape[0]) & (j < z.shape[1])
+        i, j = i[inside], j[inside]
+        valid = (z[i, j] >= pc._MIN_DEPTH_MM*.001) & (z[i, j] <= floor_limit)
+        floor_votes[inside] += valid & (height[i, j] >= -below) & (height[i, j] <= floor_top)
+        raised_neighbour[inside] |= valid & (height[i, j] > floor_top)
+    isolated = (floor_votes >= 2) & ~raised_neighbour
+    rows, cols = rows[isolated], cols[isolated]
+    if not len(rows):
+        return
+    ambiguous = np.zeros(static.shape, bool)
+    r, c = indices(local[rows, cols], np.asarray(ORIGIN), pc.RESOLUTION, static.shape)
+    ambiguous[r, c] = True
+    # Any other measured obstacle surface in this column retains its static hit.
+    independent = ((z >= pc._MIN_DEPTH_MM*.001) & (z <= pc._MAX_DEPTH_MM*.001)
+                   & (height > floor_top) & (height <= pc._BODY_TOP_M) & ~classified)
+    independent[rows, cols] = False
+    r, c = indices(local[independent], np.asarray(ORIGIN), pc.RESOLUTION, static.shape)
+    ambiguous[r, c] = False
+    static[ambiguous & (static == 1)] = -1
+
+
 def _current_layers(depth,geom,mount,boxes,*,collect_edges=False):
     """Project registered depth once for all instantaneous and historical layers.
 
@@ -284,10 +324,23 @@ def _current_layers(depth,geom,mount,boxes,*,collect_edges=False):
     local=pc.to_base(rays*z[...,None],mount)
     windows=tuple(_box_windows(boxes,geom,pixel_bounds))
     likely=np.zeros(z.shape,bool)
+    top_edges = None
     for box,_,window in windows:
-        likely[window] |= person_candidates(depth,geom,(box,),u[window],v[window],z[window])
+        # Only the actual sensor boundary can leave half a surrounding ring
+        # unobservable. A crop in the middle of the frame is not such a boundary.
+        clipped = None
+        if collect_edges and window[0].start <= 1:
+            window = (slice(0, window[0].stop), window[1])
+            if top_edges is None:
+                top_edges = np.zeros(z.shape, bool)
+            clipped = top_edges[window]
+        likely[window] |= person_candidates(depth,geom,(box,),u[window],v[window],z[window],
+                                             clipped_edges=clipped)
     suspect = (person_contour_edges(z, likely, windows, (geom.fx/stride, geom.fy/stride))
                if collect_edges and windows else None)
+    if top_edges is not None and top_edges.any():
+        top_edges &= ~likely
+        suspect = top_edges if suspect is None else suspect | top_edges
     if suspect is not None:
         height = local[..., 2]
         suspect &= (height > floor_top) & (height <= pc._BODY_TOP_M)
@@ -296,6 +349,9 @@ def _current_layers(depth,geom,mount,boxes,*,collect_edges=False):
     def finish(layers):
         if not collect_edges:
             return layers
+        if boxes is not None:
+            _defer_quantized_floor_cells(layers[1], local, z, classified, values[2],
+                                        floor_top, below, floor_limit)
         if suspect is None or not suspect.any():
             return layers, None
         grid, static, _, background = layers

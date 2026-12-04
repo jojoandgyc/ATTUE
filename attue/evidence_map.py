@@ -28,10 +28,11 @@ def change_frame(points, pose, inverse=False):
     return result
 
 
-def indices(points, origin, res, shape):
+def indices(points, origin, res, shape, *, return_mask=False):
     rc = np.floor((points[:,[1,0]]-origin[::-1])/res).astype(np.int64)
     ok = (rc>=0).all(axis=1)&(rc<shape).all(axis=1)
-    return rc[ok,0], rc[ok,1]
+    rows, cols = rc[ok,0], rc[ok,1]
+    return (rows, cols, ok) if return_mask else (rows, cols)
 
 
 def voxel_keys(points, resolution):
@@ -77,7 +78,7 @@ def _person_side_samples(u, z, left, right, torso):
     return side
 
 
-def _mark_foreground_against_torso(likely, foreground, upper, torso_samples):
+def _mark_foreground_against_torso(likely, foreground, upper, torso_samples, clipped_edges):
     """A compact return seen against the torso has no independent static witness."""
     if not np.any(foreground & ~likely):
         return
@@ -93,26 +94,35 @@ def _mark_foreground_against_torso(likely, foreground, upper, torso_samples):
     kernel = np.ones((5, 5), np.uint8)
     for label in np.flatnonzero(candidates) + 1:
         x, y, w, h, _ = stats[label]
-        if x < 2 or y < 2 or x+w+2 > labels.shape[1] or y+h+2 > labels.shape[0]:
+        if x < 2 or x+w+2 > labels.shape[1] or y+h+2 > labels.shape[0]:
             continue
-        area = np.s_[y-2:y+h+2, x-2:x+w+2]
+        clipped = y < 2
+        if clipped and clipped_edges is None:
+            continue
+        top = max(0, y-2)
+        area = np.s_[top:y+h+2, x-2:x+w+2]
         part = labels[area] == label
         ring = cv2.dilate(part.astype(np.uint8), kernel).astype(bool) & ~part
+        if clipped:
+            # A raised hand can reach the top of the sensor. Count the visible
+            # witnesses inside the box; pixels beyond its top cannot vote.
+            ring[:2] &= upper[area][:2]
         if np.any(ring & ~upper[area]):
             continue
         backing = ring & torso_samples[area]
         if 3 * np.count_nonzero(backing) < 2 * np.count_nonzero(ring):
             continue
-        # Require surrounding measured torso on every side. A patch attached
-        # to a wall, the edge of the image, or mostly holes lacks that evidence.
-        cy, cx = (h+4)//2, (w+4)//2
+        # Require torso support in all four visible quadrants. The clipped
+        # case can only enter the height-resolved, reversible contact history.
+        cy, cx = y+h//2-top, (w+4)//2
         quadrants = (np.s_[:cy,:cx], np.s_[:cy,cx:], np.s_[cy:,:cx], np.s_[cy:,cx:])
         if all(np.any(ring[q]) and 2*np.count_nonzero(backing[q]) >= np.count_nonzero(ring[q])
                for q in quadrants):
-            likely[area] |= part
+            destination = clipped_edges if clipped else likely
+            destination[area] |= part
 
 
-def person_candidates(depth, geom, boxes, u, v, z):
+def person_candidates(depth, geom, boxes, u, v, z, *, clipped_edges=None):
     """Mark measured person surfaces for short-lived occupancy, including a reaching arm."""
     likely=np.zeros(z.shape,bool)
     for box in boxes:
@@ -144,7 +154,7 @@ def person_candidates(depth, geom, boxes, u, v, z):
         cv2.floodFill(z.astype(np.float32),flood_mask,(int(col),int(row)),0.,.06,.06,
                       flags=4|cv2.FLOODFILL_MASK_ONLY|(2<<8))
         likely |= extension & (flood_mask[1:-1,1:-1]==2)
-        _mark_foreground_against_torso(likely, upper & extension, upper, torso_samples)
+        _mark_foreground_against_torso(likely, upper & extension, upper, torso_samples, clipped_edges)
     return likely
 
 
@@ -179,6 +189,66 @@ def _clipped_surface(depth, body, rim, first, second, focal_px):
     return supported & ~body[rim]
 
 
+def _mark_small_surface_gaps(depth, body, valid, suspect):
+    """Defer a measured 2×2 mask gap only inside an observed person surface."""
+    if min(body.shape) < 4:
+        return
+    # At each inner top-left pixel require a complete one-sample person rim.
+    # A thin object continuing outside the patch therefore cannot qualify.
+    ring = np.ones((4, 4), np.uint8)
+    ring[1:3, 1:3] = 0
+    enclosed = cv2.erode(body.astype(np.uint8), ring, anchor=(1, 1),
+                         borderType=cv2.BORDER_CONSTANT, borderValue=0)[1:-2, 1:-2]
+    missing = valid & ~body
+    top_left, top_right = missing[1:-2, 1:-2], missing[1:-2, 2:-1]
+    bottom_left, bottom_right = missing[2:-1, 1:-2], missing[2:-1, 2:-1]
+    pairs = ((top_left & top_right) | (bottom_left & bottom_right)
+             | (top_left & bottom_left) | (top_right & bottom_right))
+    tolerance = PEER_DELTA_MM * .001
+    for y, x in zip(*np.nonzero(enclosed & pairs)):
+        patch = depth[y:y+4, x:x+4]
+        inner = np.s_[y+1:y+3, x+1:x+3]
+        if not valid[inner].all():
+            continue
+        samples = depth[inner][missing[inner]]
+        near, far = samples.min(), samples.max()
+        if far-near > tolerance:
+            continue
+        sides = (patch[0, 1:3], patch[-1, 1:3], patch[1:3, 0], patch[1:3, -1])
+        if all(((side >= far-tolerance) & (side <= near+tolerance)).any() for side in sides):
+            suspect[inner] |= missing[inner]
+
+
+def _extend_clipped_foreground(depth, body, suspect, focal_px):
+    """Follow a measured contour sideways within the clipped top of a person."""
+    if focal_px is None or depth.shape[0] < 5:
+        return
+    # Two adjoining rows must already provide contour evidence. A single
+    # end-of-image sample, or a hole through to a different surface, cannot
+    # seed a new edge. Work only over the inward person silhouette.
+    band = depth[:4]
+    tol = PEER_DELTA_MM * .001
+    anchors = (suspect[:4] & suspect[1:5] & (np.abs(band-depth[1:5]) <= tol))
+    anchors[1:] |= (suspect[1:4] & suspect[:3] & (np.abs(band[1:]-band[:-1]) <= tol))
+    if not anchors.any():
+        return
+    silhouette = body[:10].any(axis=0)
+    columns = np.arange(band.shape[1])
+    for order in (slice(None), slice(None, None, -1)):
+        z = band[:, order]
+        measured = ((z >= pc._MIN_DEPTH_MM*.001) & (z <= pc._MAX_DEPTH_MM*.001)
+                    & silhouette[order])
+        changes = ~measured[:, :-1] | ~measured[:, 1:] | (np.abs(np.diff(z, axis=1)) > tol)
+        beginnings = np.maximum.accumulate(np.where(changes, columns[1:], 0), axis=1)
+        anchor = np.maximum.accumulate(np.where(anchors[:, order], columns, -1), axis=1)
+        joined = (anchor >= 0) & measured & ~body[:4, order]
+        joined[:, 1:] &= anchor[:, 1:] >= beginnings
+        gap = columns-anchor
+        reference = np.take_along_axis(z, np.maximum(anchor, 0), axis=1)
+        span_sq = (gap*np.maximum(z, reference)/focal_px)**2 + (z-reference)**2
+        suspect[:4, order] |= joined & (gap <= 10) & (span_sq <= .06**2)
+
+
 def person_contour_edges(z, person, windows, sampled_focal_px=(None, None)):
     """Measured returns at an ambiguous silhouette or its image-clipped edge."""
     if not person.any():
@@ -204,8 +274,7 @@ def person_contour_edges(z, person, windows, sampled_focal_px=(None, None)):
         body = person[roi] & valid
         if not body.any():
             continue
-        # Only an interior one-sample hole with matching measured person
-        # depths on all four sides is a candidate for short-lived history.
+        # For a single missing mask sample, compare its four direct neighbours.
         enclosed = (body[:-2, 1:-1] & body[2:, 1:-1] & body[1:-1, :-2] & body[1:-1, 2:]
                     & valid[1:-1, 1:-1] & ~body[1:-1, 1:-1])
         y, x = np.nonzero(enclosed)
@@ -216,6 +285,7 @@ def person_contour_edges(z, person, windows, sampled_focal_px=(None, None)):
         for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             supported &= np.abs(depth[y+dy, x+dx]-centre) <= PEER_DELTA_MM*.001
         suspect[roi][y[supported], x[supported]] = True
+        _mark_small_surface_gaps(depth, body, valid, suspect[roi])
         # Do not flag the back wall seen past a shoulder. Require a nearby person
         # surface at comparable range AND actual farther returns at the discontinuity.
         body_near = cv2.erode(np.where(body, depth, np.inf), kernel)
@@ -229,6 +299,8 @@ def person_contour_edges(z, person, windows, sampled_focal_px=(None, None)):
                                         borderType=cv2.BORDER_CONSTANT, borderValue=0.))
         farther = cv2.dilate(adjacent, kernel)
         suspect[roi] |= valid & ~body & near_body & (farther > depth+.18)
+    if any(rows.start <= 1 for _, _, (rows, _) in windows):
+        _extend_clipped_foreground(z, person, suspect, sampled_focal_px[0])
     return suspect if suspect.any() else None
 
 

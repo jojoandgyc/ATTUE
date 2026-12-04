@@ -1,6 +1,6 @@
 """Read-only comparison of requested stops, measured feedback, and route recovery."""
 import argparse
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import json
 import math
@@ -12,6 +12,159 @@ def _nonzero_ack(row):
     receipt=row.get("receipt") or {}
     return (receipt.get("kind")=="speed" and receipt.get("dispatched") is True
             and receipt.get("acknowledged") is True and bool(row.get("left_rpm") or row.get("right_rpm")))
+
+
+def _forward_follow_wait(events, start, end, stops):
+    """Intersect observed forward goals, controller requests and acknowledged wire intervals."""
+    if start is None:
+        return None
+    goals = sorted(events["attue_world_target"], key=lambda r: r["emitted_at"])
+    tracking = sorted(events["attue_route_tracking"], key=lambda r: r["emitted_at"])
+    if not goals or not tracking:
+        return None
+    goal_times = [r["emitted_at"] for r in goals]
+    tick_times = [r["emitted_at"] for r in tracking]
+    stop_times = [r["start_at"] for r in stops]
+    boundaries = sorted({start, end} | {t for t in goal_times + tick_times + stop_times
+                                        if start < t < end} | {r["end_at"] for r in stops if start < r["end_at"] < end})
+    ahead_s = 0.
+    waiting_write_s = 0.
+    zero_by_reason = Counter()
+    for lower, upper in zip(boundaries, boundaries[1:]):
+        g = bisect_right(goal_times, lower)-1
+        k = bisect_right(tick_times, lower)-1
+        if g < 0 or k < 0:
+            continue
+        goal, tick = goals[g], tracking[k]
+        station, pose = goal.get("station_xy"), tick.get("pose")
+        if (goal.get("mode") != "follow" or goal.get("evidence_kind") != "metric"
+                or goal.get("session") is None or goal["session"] != tick.get("session")
+                or goal.get("epoch") is None or goal["epoch"] != tick.get("epoch")
+                or not station or not pose or not tick.get("requested_pair")
+                or goal.get("valid_until") is None):
+            continue
+        # Same longitudinal 8 cm station criterion as the global follow solver.
+        x, y, yaw = pose
+        if (station[0]-x)*math.cos(yaw) + (station[1]-y)*math.sin(yaw) <= .08:
+            continue
+        duration = min(upper, goal["valid_until"])-lower
+        if duration <= 0.:
+            continue
+        ahead_s += duration
+        index = bisect_right(stop_times, lower)-1
+        if index >= 0 and lower < stops[index]["end_at"]:
+            if any(tick["requested_pair"]):
+                waiting_write_s += duration
+            else:
+                zero_by_reason[tick["reason"]] += duration
+    return dict(station_ahead_s=ahead_s, zero_ack_s=sum(zero_by_reason.values())+waiting_write_s,
+                zero_request_by_reason_s=dict(zero_by_reason), nonzero_request_during_zero_ack_s=waiting_write_s)
+
+
+def _forward_response(changes, feedback, sample_times, end):
+    """Compare unchanged forward setpoints with real encoder samples on the ACK clock."""
+    intervals = []
+    for stamp, pair, _, _ in changes:
+        if stamp > end:
+            break
+        if not intervals or intervals[-1][1] != pair:
+            intervals.append((stamp, pair))
+    errors, rise_ms = [], []
+    held = steps = 0
+    for (at, pair), (until, _) in zip(intervals, intervals[1:] + [(end, None)]):
+        if pair is None or min(pair) <= 0 or until-at < .35:
+            continue
+        held += 1
+        first, settled, last = (bisect_left(sample_times, t) for t in (at, at+.25, until))
+        for _, left, right in feedback[settled:last]:
+            errors.extend((abs(left-pair[0]), abs(right-pair[1])))
+        if not first or at-feedback[first-1][0] > .15:
+            continue
+        _, before_l, before_r = feedback[first-1]
+        if max(pair[0]-before_l, pair[1]-before_r) < 5:
+            continue
+        steps += 1
+        for sample, left, right in feedback[first:last]:
+            if max(abs(left-pair[0]), abs(right-pair[1])) <= 2:
+                rise_ms.append(1000*(sample-at))
+                break
+    return dict(forward_holds_at_least_350ms=held, wheel_samples_after_250ms=len(errors),
+                median_abs_error_rpm=statistics.median(errors) if errors else None,
+                forward_steps_at_least_5rpm=steps, steps_observed_within_2rpm=len(rise_ms),
+                median_first_observed_within_2rpm_ms=statistics.median(rise_ms) if rise_ms else None)
+
+
+def _acknowledged_motion(events):
+    """Measure command intervals after the first paired motion ACK, on the wire clock."""
+    ticks = {row["sequence"]: row for row in events["attue_tick"]}
+    ends = [r["emitted_at"] for r in events["attue_session_stop"]]
+    if not ends and not ticks:
+        return None
+    end = min(ends) if ends else max(r["t"] for r in ticks.values())
+    changes = []
+    for channel in ("attue_write", "attue_cancel_stop"):
+        for row in events[channel]:
+            receipt = row.get("receipt") or {}
+            at = receipt.get("completed_at")
+            kind = receipt.get("kind")
+            if (at is None or not receipt.get("dispatched") or not receipt.get("acknowledged")
+                    or kind not in ("speed", "stop")):
+                continue
+            pair = (0, 0) if kind == "stop" else (row["left_rpm"], row["right_rpm"])
+            tick = ticks.get(row.get("sequence"), {})
+            changes.append((at, pair, tick.get("reason", channel), tick.get("cap")))
+    for row in events["attue_guarded_partial_recovery"]:
+        if row["phase"] == "rollback_acknowledged" and len(set(row.get("stop_acks") or ())) == 2:
+            changes.append((row["stopped_at"], (0, 0), row["reason"], row.get("cap")))
+    for row in events["attue_recovery"]:
+        if row["phase"] == "begin":
+            changes.append((row["emitted_at"], None, "feedback_link_recovery", None))
+
+    feedback = sorted((r["sampled_at"], r["left_rpm"], r["right_rpm"])
+                      for channel in ("attue_feedback", "attue_guarded_partial_stop_feedback")
+                      for r in events[channel])
+    sample_times = [r[0] for r in feedback]
+    first_motion = None
+    stops, positive = [], []
+    active_stop = None
+    previous_known = False
+    changes.sort(key=lambda c: c[0])
+    for at, pair, reason, cap in changes:
+        if at > end:
+            break
+        if pair is None or any(pair):
+            if active_stop is not None:
+                active_stop["end_at"] = at
+                active_stop["next_nonzero_ack"] = at if pair is not None else None
+                active_stop["end_reason"] = "nonzero_ack" if pair is not None else reason
+                active_stop = None
+            if pair is not None:
+                if first_motion is None:
+                    first_motion = at
+                if min(pair) > 0:
+                    positive.append(pair)
+            previous_known = pair is not None
+        elif previous_known and active_stop is None:
+            active_stop = dict(start_at=at, reason=reason, cap=cap, end_at=end,
+                               next_nonzero_ack=None, end_reason="session_end" if ends else "last_tick")
+            stops.append(active_stop)
+    for stop in stops:
+        left, right = (bisect_left(sample_times, stop[k]) for k in ("start_at", "end_at"))
+        stop["duration_s"] = stop["end_at"] - stop["start_at"]
+        stop["encoder_samples"] = right - left
+        stop["observed_double_zero"] = any(l == 0 and r == 0 for _, l, r in feedback[left:right])
+    measured = [(l, r) for at, l, r in feedback
+                if first_motion is not None and first_motion <= at <= end and min(l, r) > 0]
+    def forward_summary(pairs):
+        means = [(l+r)/2 for l, r in pairs]
+        return dict(samples=len(pairs), median_rpm=statistics.median(means) if means else None,
+                    peak_rpm=max(means, default=None), both_at_least_100_rpm=sum(min(p) >= 100 for p in pairs))
+    return dict(first_nonzero_ack=first_motion, observed_until=end,
+                metric_forward_follow=_forward_follow_wait(events, first_motion, end, stops),
+                forward_pair_mean_ack=forward_summary(positive),
+                forward_response=_forward_response(changes, feedback, sample_times, end),
+                forward_pair_mean_encoder=forward_summary(measured), zero_transitions=len(stops),
+                zero_ack_seconds=sum(s["duration_s"] for s in stops), episodes=stops)
 
 
 def _timely(rows, published, exposure, limit):
@@ -165,6 +318,7 @@ def audit(run, window=None):
             if elapsed>=0:
                 verified_to_ack.append(elapsed*1000.)
     result=dict(run=str(run.resolve()),control_ticks=len(ticks),zero_requests=len(stopped),
+        acknowledged_motion=_acknowledged_motion(events),
         zero_request_ratio=len(stopped)/len(ticks),longest_zero_request_s=longest,
         zero_reasons=dict(Counter(r["reason"] for r in stopped)),
         control_gap_p95_ms=p95([dt*1000 for _,dt in intervals]),

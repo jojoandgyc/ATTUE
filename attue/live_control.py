@@ -162,6 +162,7 @@ class Executor:
         self.last_feedback_read = None
         self._recent_speed_span = (-math.inf, FEEDBACK_SLOT_GUARD_S)
         self.last_speed_pair_duration_s = None
+        self.last_pair_wire_s = None
         self._paired_write_samples = deque(maxlen=12)
         self.speed_pair_not_before = -math.inf
         self.last_tick = None
@@ -278,6 +279,7 @@ class Executor:
         # A verified link starts cold. Old SPEED timings cannot price or
         # discount a new session's first write; wheel leases still apply.
         self.last_speed_pair_duration_s = None
+        self.last_pair_wire_s = None
         self._recent_speed_span = (-math.inf, FEEDBACK_SLOT_GUARD_S)
         # The usual state path now sees the first accepted post-fence sample;
         # no coasting/handshake readings justify an exposure during recovery.
@@ -1320,6 +1322,7 @@ class Executor:
         """Use a bound on the first SPEED transmission, not the earlier tick."""
         boundary=completed
         verified_pair = False
+        self.last_pair_wire_s = None
         if (isinstance(receipt,dict) and receipt.get("dispatched") is True
                 and receipt.get("acknowledged") is True and receipt.get("kind")=="speed"):
             transactions=receipt.get("transactions")
@@ -1346,12 +1349,16 @@ class Executor:
                     # historical cost of a complete pair. A partial trace still
                     # provides the existing conservative last-attempt estimate.
                     other = "0x0045" if row["register"] == "0x0041" else "0x0041"
-                    verified_pair = any(
+                    companion = next((t for t in transactions[index+1:] if
                         isinstance(t, dict) and t.get("function") == "0x10"
                         and t.get("register") == other and t.get("stage") == "complete"
                         and not t.get("rx_uncertain") and isinstance(t.get("started"), (float, int))
-                        and boundary <= t["started"] <= completed for t in transactions[index+1:])
+                        and boundary <= t["started"] <= completed), None)
+                    verified_pair = companion is not None
                     if verified_pair:
+                        times = row.get("elapsed_ms"), companion.get("elapsed_ms")
+                        if all(isinstance(t, (int, float)) and math.isfinite(t) and t > 0 for t in times):
+                            self.last_pair_wire_s = sum(times) / 1000.
                         self._paired_write_samples.append((completed, completed-stamp))
                 break
         if not verified_pair:

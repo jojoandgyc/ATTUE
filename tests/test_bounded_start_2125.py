@@ -88,17 +88,38 @@ def test_recorded_slot_reaches_both_registers_and_leaves_time_for_feedback(monke
     assert serial.write_timeouts[1] < serial.write_timeouts[0] < .15
 
 
-def test_second_side_timeout_uses_remaining_absolute_budget_and_starts_recovery(monkeypatch):
+@pytest.mark.parametrize('failure', ['missing_ack', 'companion_quiet_deadline'])
+def test_second_side_timeout_uses_remaining_absolute_budget_and_starts_recovery(monkeypatch, failure):
     from car_control_modular.mssd_motor import MotionWriteRecovering
     from continuous_follow.hardware import MotorFeedbackRecovering
     ctl, guard, serial, clock = board(monkeypatch, late_left=True)
     intent = prepare(ctl)
+    unsent = failure == 'companion_quiet_deadline'
+    if unsent:
+        # CAP720: right ACK complete, ~10.15 ms left, scheduler wakes the
+        # companion after 10.64 ms while waiting for frame separation.
+        serial.responses.pop()  # no left request, no left response
+        normal_write = serial.write
+        def finish_right_near_deadline(data):
+            written = normal_write(data)
+            clock.now = ctl._bounded_start_until - .010151 - 2*serial.read_delay
+            return written
+        monkeypatch.setattr(serial, 'write', finish_right_near_deadline)
+        monkeypatch.setattr(guard, '_sleep', lambda duration: clock.sleep(.010640))
     with pytest.raises(MotionWriteRecovering):
         ctl.motor.write(intent)
-    assert clock() == pytest.approx(ctl._bounded_start_until, abs=1e-7, rel=0.)
+    expected = ctl._bounded_start_until + (.010640-.010151 if unsent else 0.)
+    assert clock() == pytest.approx(expected, abs=1e-7, rel=0.)
     assert guard.rx_uncertain and ctl.motor.feedback_recovery_active
     assert ctl.motor.backend.last_speed_receipt is None
-    assert len(serial.writes) == 2
+    assert len(serial.writes) == (1 if unsent else 2)
+    if unsent:
+        failed = guard.last_recovery['failed_transaction']
+        assert failed['stage'] == 'quiet' and failed['tx_written'] == failed['read_calls'] == 0
+        assert failed['paired_right_ack_sequence'] == failed['seq'] - 1
+        assert guard.last_recovery['failure_mode'] == 'right_ack_left_unsent'
+        monkeypatch.setattr(serial, 'write', normal_write)
+        monkeypatch.setattr(guard, '_sleep', clock.sleep)
     # The STOP/recovery operations must have the native transaction budget.
     assert getattr(guard._speed_window, 'deadline', None) is None
     assert serial.timeout == .15 and serial.write_timeout is None
@@ -123,6 +144,9 @@ def test_second_side_timeout_uses_remaining_absolute_budget_and_starts_recovery(
     else:
         pytest.fail("STOP and zero-wheel recovery did not finish")
     assert recovered['recovery']['outcome'] == 'recovered'
+    assert recovered['recovery']['stop_acknowledged'] == ['right', 'left']
+    assert recovered['recovery']['fence_completed'] and recovered['recovery']['zero_samples'] == 2
+    assert len([p for p in serial.writes if p[1] == 16]) == (1 if unsent else 2)
     assert not guard.rx_uncertain and not ctl.motor.feedback_recovery_active
     assert recovered['left_rpm'] == recovered['right_rpm'] == 0
     assert ctl.motor.backend.last_speed_receipt is None

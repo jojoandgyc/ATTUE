@@ -102,6 +102,27 @@ def test_measured_obstacle_is_routed_around_and_full_curve_verified():
     assert math.dist((p.x,p.y),(4.,0.)) < .04
 
 
+def test_alternate_rolling_station_beats_first_reachable_pivot_around_obstacle():
+    measured = frame()
+    measured.cells[44, 33] = 1
+    geometry = _MapHistory(.1).update(measured, SCOPE, 1)
+    target = (3.5, -1.)
+    station, heading = UnifiedWorld(None)._station((0., 0., 0.), target, visible=True)
+    follow = replace(goal(), target_xy=target, station_xy=station, heading=heading)
+    legs, reason, _ = _solve(follow, START, geometry, ())
+    assert reason == 'follow_station' and legs[0].distance > 0.
+    assert _clear_prefix(geometry, START, legs) == (legs, True)
+
+
+def test_last_metric_course_respects_blockage_and_cannot_reverse_past_station():
+    course = replace(goal(xy=(3., 0.)), evidence_kind='last_metric_course')
+    geometry = _MapHistory(.1).update(frame(wall=True), SCOPE, 1)
+    legs, reason, _ = _solve(course, START, geometry, ())
+    assert reason == 'measured_route_limit' and 0. < legs[0].distance < 3.
+    assert _clear_prefix(geometry, START, legs) == (legs, True)
+    assert not _solve(course, Pose(3.2, 0., 0.), geometry, ())[0]
+
+
 def test_unclassified_positive_and_transient_person_expire_separately_from_static():
     history = _MapHistory(.1)
     f = frame(wall=True)
@@ -230,7 +251,9 @@ def test_new_map_fences_older_unacknowledged_path_even_if_latest_route_is_clear(
     planner = UnifiedRoutePlanner(published.append,clock=lambda:10.3)
     scope = dict(session_id='gate',epoch=SCOPE,pose=START)
     def preferred(g,p,m,v,**options):
-        return ((Segment(3.,0.),) if g.cap==100 else (Segment(0.,math.pi/2),),
+        # The alternative has a checked departure after turning away from the
+        # person; the obstacle on the first route leaves this bypass clear.
+        return ((Segment(3.,0.),) if g.cap==100 else (Segment(0.,math.pi/2), Segment(.5,0.)),
                 'test_route',None)
     with patch('attue.unified_routes._solve',preferred):
         planner.start()
@@ -914,7 +937,8 @@ def test_hard_stop_blocks_lock_free_deadline_while_publication_is_in_flight(reas
     from attue.unified_continuation import RouteProgress
 
     entered, release = threading.Event(), threading.Event()
-    planner = UnifiedRoutePlanner(clock=lambda: 10.)
+    published = []
+    planner = UnifiedRoutePlanner(published.append, clock=lambda: 10.)
     kw = dict(session_id='run', epoch=SCOPE, pose=START)
     publish = planner._publish
     sender = None
@@ -928,7 +952,8 @@ def test_hard_stop_blocks_lock_free_deadline_while_publication_is_in_flight(reas
     with patch.object(planner, '_publish', side_effect=pause_publication):
         planner.start()
         try:
-            planner.submit(goal(), frame(), **kw)
+            # The measured obstruction follows the clear map used to plan A.
+            planner.submit(goal(), frame(at=9.95), **kw)
             wait_for(lambda: planner.latest() is not None)
             a = planner.latest()
             assert planner.execution_deadline(a) > 10.
@@ -944,8 +969,9 @@ def test_hard_stop_blocks_lock_free_deadline_while_publication_is_in_flight(reas
             assert planner.latest() is a
             assert planner.execution_deadline(a) < 10.
             release.set()
-            wait_for(lambda: planner.latest() is not a)
-            assert planner.latest().reason == reason and planner.execution_deadline(a) < 10.
+            wait_for(lambda: len(published) > 1)
+            assert published[1].reason == reason and all(not route.segments for route in published[1:])
+            assert planner.execution_deadline(a) < 10.
         finally:
             release.set()
             if sender:

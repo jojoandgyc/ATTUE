@@ -9,6 +9,8 @@ from attue.unified_continuation import RouteProgress, near_braking_contact
 from attue.unified_execution import GlobalRoute
 from attue.unified_local import check_current_leg, pending_route_contact, review_committed_view
 from attue.unified_routes import RouteMap
+from attue.spatial_frames import compose_planar, inverse_planar
+from attue.swept_geometry import first_contact
 
 
 START = Pose(0., 0., 0.)
@@ -26,6 +28,36 @@ def paint(frame, x_min, x_max, y_min, y_max, value):
     x = frame.origin[0] + (cols+.5)*frame.resolution
     y = frame.origin[1] + (rows+.5)*frame.resolution
     frame.cells[(x >= x_min) & (x <= x_max) & (y >= y_min) & (y <= y_max)] = value
+
+
+@pytest.mark.parametrize("distance, turn", [(1.35, .07), (-.6, -.25), (0., 1.2), (.72, -1.1), (0., 3.5)])
+def test_rotated_exposure_keeps_the_first_exact_contact(distance, turn):
+    # Check individual obstacles (including along the chassis edges) against
+    # the full polygon test before and after rotating the observation.
+    world_start = (.55, -.23, .64)
+    arc = Segment(distance, turn)
+    start = Pose(*world_start)
+    route = GlobalRoute("run", (1,0), 1, 1, start, (arc,), 11., clearance_m=.1)
+    found, clear = 0, 0
+    for exposure in ((.4, -.1, .53), (1.15, -.65, -1.1)):
+        rel = compose_planar(inverse_planar(exposure), world_start)
+        frame = replace(view(), pose=exposure)
+        for row in range(45, 116, 7):
+            for col in range(0, 66, 5):
+                # Known static point on an otherwise unobserved frame.
+                frame.cells[row, col] = 1
+                expected = first_contact(lambda a,b,c,d: frame.cells[a:b,c:d] == 1,
+                                         frame.cells.shape, frame.origin, frame.resolution, rel,
+                                         distance, turn, 1., clearance=.1, inspect_visible_portion=True)
+                actual = pending_route_contact(route, start, None, [(frame, 10.5)], NOW)
+                if isinstance(expected, tuple):
+                    assert actual is not None and (actual.row, actual.column) == expected[:2]
+                    found += 1
+                else:
+                    assert actual is None
+                    clear += 1
+                frame.cells[row, col] = -1
+    assert found and clear
 
 
 def test_absent_current_depth_cannot_be_replaced_by_an_older_free_frame():
@@ -193,3 +225,30 @@ def test_measured_cell_inside_picture_blocks_even_when_part_of_vehicle_is_outsid
     moving = replace(still, acknowledged_motion=(.4, 0., 20.))
     state, hit = review_committed_view(route, START, moving, frame, NOW)
     assert state == "braking_blocked" and hit.frame is frame
+
+
+def test_empty_arc_query_keeps_map_edges_and_first_hit(monkeypatch):
+    from attue import swept_geometry as sweep
+
+    origin = (-2., -2.)
+    grid = np.zeros((100, 100), bool)
+    queries = []
+
+    def patch(r0, r1, c0, c1):
+        queries.append((r0, r1, c0, c1))
+        return grid[r0:r1, c0:c1]
+
+    def first(pose, distance, angle, *, visible=False):
+        return sweep.first_contact(patch, grid.shape, origin, .05, pose, distance, angle, 1.,
+                                   clearance=.10, inspect_visible_portion=visible)
+
+    start = (0., 0., 0.)
+    assert first(start, .9, -.12) is None and len(queries) == 1
+    # A wide sweep at the edge still inspects the visible cells and reports
+    # leaving the map. A genuine obstacle must retain its row and substep.
+    assert first((2.3, 0., 0.), .7, .2, visible=True) == 'outside_map'
+    grid[40, 74] = True
+    witness = first(start, .9, -.12)
+    assert witness[:2] == (40, 74)
+    monkeypatch.setattr(sweep, 'sweep_world_bounds', lambda *_: (-10., -10., 10., 10.))
+    assert first(start, .9, -.12) == witness

@@ -12,7 +12,7 @@ ATTUE 是为现有 Gemini 335、RK3588 和双轮差速小车建立的独立工�
 
 ### 当前板端入口
 
-`./run-attue --check` 检查配置。输出中的 `navigation_mode=unified` 和 `global_route_only=true` 表示选中了统一地图路线。现场测试命令为 `./run-attue --drive --duration 60`，保留手势启停、20 Hz 控制和单轮 24 RPM 试验上限。
+`./run-attue --check` 检查配置。输出中的 `navigation_mode=unified` 和 `global_route_only=true` 表示选中了统一地图路线。现场测试命令为 `./run-attue --drive --duration 60`，由手势启停，运控以 20 Hz 运行。默认 `forward_cruise_rpm=100`。沿完整跟随路线向前直行或走缓弧时，若人物测距、前方通道和制动余程支持，双轮可逐步提速至 100 RPM，直行约为 1.36 米/秒。短段、倒车和搜索沿用单轮 24 RPM 的低速上限。可对照 `attue_write` 的双轮回执和 `attue_feedback` 的编码器实测判断实际速度。
 
 正常运行结束后，三维网页和配套 PLY 展示距车体地平面 **1.40 米及以下**的环境点。记录器在体素融合前按相机安装标定换算高度。粉色人物点单独从原始深度采样，可显示高于这条线的头部和手。每轮实际使用的环境限高记录在 `pointcloud/status.json` 的 `max_environment_height_m`。
 

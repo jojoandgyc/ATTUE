@@ -16,6 +16,18 @@ from test_unified_execution import Axle
 from test_unified_routes import wait_for
 
 
+def test_board_entry_selects_forward_cruise_for_unified_navigation_only():
+    from attue import live_board
+
+    config = SimpleNamespace(info={})
+    with patch.object(live_board, "preflight", return_value=config), patch.object(
+            live_board, "run_board", return_value=0) as driver:
+        for options, expected in (([], 100), (["--navigation", "legacy"], None)):
+            assert live_board.main(["--drive", *options]) == 0
+            assert driver.call_args.args[1].info["forward_cruise_rpm"] == expected
+            assert driver.call_args.args[1].info["forward_follow_accel_scale"] == (1.25 if expected else 1.)
+
+
 @dataclass
 class Intent:
     sequence: int
@@ -275,7 +287,9 @@ def test_board_launch_from_real_rgbd_publications_through_shutdown(tmp_path):
                 self.hub.image(cap,t,1,rgb)
                 self.hub.depth(t,1,depth,timing)
                 obs = target(cap,t)
-                if 15 <= cap < 28:
+                # Keep the detector alive through both the last metric's
+                # remaining approach time and the subsequent heading search.
+                if 15 <= cap < 51:
                     obs["target"].update(status="searching",detected=False,bbox=None,
                                          last_seen_at=last_seen,reason="no_real_detection")
                     obs["candidates"] = []
@@ -314,7 +328,7 @@ def test_board_launch_from_real_rgbd_publications_through_shutdown(tmp_path):
             patch.object(board,"shared_owners",return_value=nullcontext()), \
             patch("attue.live_sensor.SensorSession",Source), \
             patch("attue.electronic_parking.ParkingBoardMotor", side_effect=Motor) as simulated_motor:
-        result = board.main(["--drive","--duration","2","--no-ir-stop","--no-pointcloud",
+        result = board.main(["--drive","--duration","3.8","--no-ir-stop","--no-pointcloud",
                              "--no-scene-archive","--no-vio-archive"])
     simulated_motor.assert_called_once()
     run, = (tmp_path/"runs").iterdir()

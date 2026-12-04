@@ -280,7 +280,9 @@ def test_similar_goal_for_another_person_gets_its_own_check(near_planner, monkey
 @pytest.mark.parametrize("change", ["new_depth", "longer_ack_braking", "side_braking"])
 def test_measured_obstacle_fences_checked_leg(near_planner, monkeypatch, change):
     planner, progress, now, published = near_planner
-    old = global_route(planner, now[0])
+    # The clear map precedes the 9.8/9.95 near measurements below. A map
+    # exposed at 10.0 would explicitly see the older contact clear instead.
+    old = global_route(planner, 9.70)
     assert old.segments
     progress = replace(progress, route=old)
     planner.set_motion(progress)
@@ -305,8 +307,10 @@ def test_measured_obstacle_fences_checked_leg(near_planner, monkeypatch, change)
             planner.set_motion(replace(progress, pose=Pose(0., .075, .007),
                                        velocity=.04, yaw_rate=.4, peak_rpm=6.), replan=True)
     wait_for(lambda: any(route.restriction_revision > old.revision for route in published))
-    stopped = published[-1]
-    assert not stopped.segments and stopped.reason == "near_route_obstructed"
+    restricted = [route for route in published if route.restriction_revision > old.revision]
+    # The solver can immediately confirm the near stop as a chassis contact.
+    assert restricted[0].reason == "near_route_obstructed"
+    assert all(not route.segments for route in restricted)
 
 
 @pytest.mark.parametrize("change", ["withdraw", "expired_depth", "reverse_feedback"])

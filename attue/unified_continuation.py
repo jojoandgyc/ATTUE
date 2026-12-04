@@ -6,17 +6,22 @@ import numpy as np
 
 from .planner import Pose, Segment
 from .source_sweep import patch_evidence
-from .spatial_frames import compose_planar, inverse_planar
+from .spatial_frames import apply_planar, compose_planar, inverse_planar
 from .swept_geometry import BRAKE_REACTION_S, MEASURED_BODY, braking_horizon, first_contact
 from .unified_execution import ExecutionBudget, GlobalRoute, route_leg_remainder, segment_join
 
 
 NEAR_DEPTH_MAX_AGE_S = .75
+# One unchanged, acknowledged wheel pair can bridge a late encoder read.
+# Its age is always measured from the original encoder sample.
+LATE_FEEDBACK_HOLD_S = .25
 PERSON_CONTACT_S = .8
 STATIC_CONTACT_S = 12.
 CONTINUATION_RPM = 12.
 # Metres on a translating leg; radians on a pivot.
 MIN_NEAR_TRAVEL = .03
+NEAR_LOOKAHEAD_M = .30
+METRIC_APPROACH_LOOKAHEAD_M = 1.60
 
 
 def _occupied(frame):
@@ -51,6 +56,26 @@ class NearContact:
     column: int
     expires_at: float
 
+    @property
+    def world_center(self):
+        grid = self.frame
+        return apply_planar(grid.pose, (grid.origin[0] + (self.column + .5) * grid.resolution,
+                                        grid.origin[1] + (self.row + .5) * grid.resolution))
+
+    def trace_fields(self):
+        frame = self.frame
+        cell = self.row, self.column
+        layers = []
+        if frame.static is not None and frame.static[cell] == 1:
+            layers.append("static")
+        if frame.dynamic is not None and frame.dynamic[cell]:
+            layers.append("dynamic")
+        if frame.person_edges is not None and np.any((frame.person_edges.cells == cell).all(axis=1)):
+            layers.append("person_edge")
+        return dict(cap=frame.cap, exposure=frame.stamp, cell_rc=tuple(map(int, cell)),
+                    world_xy_m=self.world_center, resolution_m=frame.resolution,
+                    layers=layers or ["current_unclassified"], expires_at=self.expires_at)
+
     @classmethod
     def measured(cls, frame, row, column, *, ordinary_until=None):
         # Static and dynamic are independent observations at the same ground
@@ -74,8 +99,25 @@ class NearContact:
         size = old.resolution
         x = np.array([old.origin[0]+(self.column+.5)*size])
         y = np.array([old.origin[1]+(self.row+.5)*size])
-        cells = np.where(_occupied(newer), 1, newer.cells)
-        free, = patch_evidence(cells, newer.origin, size, old.pose, newer.pose, x, y, size/2, size/2)
+        # An equal-size rotated cell can overlap only the 3x3 neighbourhood
+        # of its projected centre. This check can run under the planner lock.
+        u, v = apply_planar(inverse_planar(newer.pose), self.world_center)
+        col = math.floor((u-newer.origin[0])/size)
+        row = math.floor((v-newer.origin[1])/size)
+        h, w = newer.cells.shape
+        c0, c1 = max(0, col-1), min(w, col+2)
+        r0, r1 = max(0, row-1), min(h, row+2)
+        if c0 >= c1 or r0 >= r1:
+            return False
+        observed = newer.observed_cells[r0:r1, c0:c1]
+        cells = observed.copy()
+        cells[newer.cells[r0:r1, c0:c1] == 1] = 1
+        if newer.static is not None:
+            cells[newer.static[r0:r1, c0:c1] == 1] = 1
+        if newer.dynamic is not None:
+            cells[newer.dynamic[r0:r1, c0:c1].astype(bool, copy=False)] = 1
+        origin = (newer.origin[0]+c0*size, newer.origin[1]+r0*size)
+        free, = patch_evidence(cells, origin, size, old.pose, newer.pose, x, y, size/2, size/2)
         return free == 0
 
     def blocks(self, pose, segments, clearance):
@@ -164,7 +206,7 @@ def _retained_positives(source, occupied, newer, sweeps, clearance):
         if not undecided.any():
             break
         if cells is None:
-            cells = np.where(_occupied(other), 1, other.cells)
+            cells = np.where(_occupied(other), 1, other.observed_cells)
             newer[index] = other, cells
         if source.pose == other.pose and source.origin == other.origin and occupied.shape == cells.shape:
             verdict[undecided] = cells[rows[undecided], cols[undecided]]
@@ -208,9 +250,9 @@ def _recent_motion_contact(sources, frame, sweeps, brake_count, clearance, now):
     return None
 
 
-def bounded_local_segment(segment):
-    """The near-field lookahead along the original curvature."""
-    scale = min(1., .30 / abs(segment.distance)) if segment.distance else 1.
+def bounded_local_segment(segment, max_distance=NEAR_LOOKAHEAD_M):
+    """Limit both travel and turn along the requested curve."""
+    scale = min(1., max_distance / abs(segment.distance)) if segment.distance else 1.
     if segment.angle:
         scale = min(scale, .25 / abs(segment.angle))
     return Segment(segment.distance*scale, segment.angle*scale)
@@ -225,14 +267,30 @@ def wheels_support_direction(progress, segment):
     return True
 
 
+def terminal_observed(frame, start, segment, occupied=None):
+    """True when measured free space supports the endpoint of this forward arc."""
+    if occupied is None:
+        occupied = _occupied(frame)
+    end = segment.advance(start)
+    end_local = compose_planar(inverse_planar(frame.pose), (end.x, end.y, end.yaw))
+
+    def observed_free(r0, r1, c0, c1):
+        return (frame.observed_cells[r0:r1, c0:c1] == 0) & ~occupied[r0:r1, c0:c1]
+
+    support = first_contact(observed_free, occupied.shape, frame.origin, frame.resolution,
+                            end_local, 0., 0., 1., newly_swept=True)
+    return isinstance(support, tuple)
+
+
 def check_local_leg(progress, start, segment, frame, retained, now, *,
-                    clearance, retained_contact=None, sources=(), braking_only=False):
+                    clearance, retained_contact=None, sources=(), braking_only=False,
+                    max_distance=NEAR_LOOKAHEAD_M):
     """Check one short forward, reverse or pivot leg from the latest actual pose."""
     if not 0. <= now-progress.feedback_at <= .15:
         return None, "wheel_feedback_unavailable", None
     if not 0. <= now-frame.stamp < NEAR_DEPTH_MAX_AGE_S:
         return None, "near_depth_expired", None
-    segment = bounded_local_segment(segment)
+    segment = bounded_local_segment(segment, max_distance)
     if not wheels_support_direction(progress, segment):
         return None, "wheel_direction_changed", None
     brakes = []
@@ -249,7 +307,7 @@ def check_local_leg(progress, start, segment, frame, retained, now, *,
         hit = first_contact(lambda r0, r1, c0, c1: occupied[r0:r1, c0:c1],
                             occupied.shape, frame.origin, frame.resolution,
                             local, arc.distance, arc.angle, 1., clearance=clearance,
-                            inspect_visible_portion=True)
+                            inspect_visible_portion=max_distance <= NEAR_LOOKAHEAD_M)
         if isinstance(hit, tuple):
             row, column = hit[:2]
             witness = NearContact.measured(frame, row, column)
@@ -257,6 +315,14 @@ def check_local_leg(progress, start, segment, frame, retained, now, *,
             return None, reason, witness
         if hit == "invalid_execution_geometry":
             return None, hit, None
+        if hit == "outside_map" and max_distance > NEAR_LOOKAHEAD_M:
+            return None, "near_sweep_outside_map", None
+    if segment.distance > NEAR_LOOKAHEAD_M+1.e-8 and not braking_only:
+        # The ordinary short entry can use local unknown space. For a
+        # longer offer the camera must also have seen some free space in
+        # the new part of the terminal footprint, in the direction of travel.
+        if not terminal_observed(frame, start, segment, occupied):
+            return None, "near_extension_unobserved", None
     for pose, arc in sweeps:
         if (retained is not None and not retained.safe(pose, arc)) or (retained_contact is not None
                 and now < retained_contact.expires_at
@@ -348,10 +414,12 @@ def near_braking_contact(progress, frame, now, clearance, *, retained_contact=No
     return None
 
 
-def continuation_deadline(frame, progress, goal):
-    deadline = min(frame.stamp+NEAR_DEPTH_MAX_AGE_S, goal.valid_until)
+def continuation_reserve(progress, *, reserve_write=True):
     peak = progress.peak_rpm
     if progress.acknowledged_motion is not None:
         peak = max(peak, progress.acknowledged_motion[2])
-    reserve = BRAKE_REACTION_S + .10 + peak/progress.braking_rpm_s
-    return deadline, reserve
+    return BRAKE_REACTION_S + peak/progress.braking_rpm_s + (.10 if reserve_write else 0.)
+
+
+def continuation_deadline(frame, progress, goal):
+    return min(frame.stamp + NEAR_DEPTH_MAX_AGE_S, goal.valid_until), continuation_reserve(progress)

@@ -23,6 +23,8 @@ import time
 
 import numpy as np
 
+from . import raster_native
+
 
 def _vector(values, n):
     values = tuple(float(v) for v in values)
@@ -86,10 +88,13 @@ def _resample_center_free(sources, u, v, yaw, cancelled):
     square-overlap test is needed solely where a measured obstacle from at
     least one layer could contribute. All layers share the same source indices.
     """
+    c, s = math.cos(yaw), math.sin(yaw)
+    # Near exact grid alignment uses the reference's cell-centre snapping rule.
+    if raster_native.history_kernel is not None and len(sources) <= 2 and min(abs(c), abs(s)) >= 1e-9:
+        return raster_native.project_history(sources, u, v, c, s, cancelled)
     ci = np.floor(u).astype(np.int64)
     cj = np.floor(v).astype(np.int64)
     outputs = [_in_frame(src, ci, cj).astype(np.int8, copy=False) for src in sources]
-    c, s = math.cos(yaw), math.sin(yaw)
     if _centres_coincide(c, s, u, v, ci, cj):
         return outputs
 
@@ -268,7 +273,7 @@ class HistoryMap:
             timings['cell_update_wall_ms'] = (time.perf_counter() - wall_end) * 1000.
             timings['cell_update_thread_cpu_ms'] = (time.thread_time() - cpu_end) * 1000.
 
-    def world_window(self, stamp):
+    def world_window(self, stamp, *, oldest_hit=None):
         """Copy this time's map-aligned rolling window, including its metric origin.
 
         The source and destination cells coincide exactly. Ring indices only
@@ -282,7 +287,10 @@ class HistoryMap:
         c = (np.arange(self.side)+x) % self.side
         indices = np.ix_(r, c)
         out = self._codes[indices]
-        out[self._times[indices] < stamp-self.ttl] = -1
+        times = self._times[indices]
+        out[times < stamp-self.ttl] = -1
+        if oldest_hit is not None:
+            np.minimum(oldest_hit, times, out=oldest_hit, where=out == 1)
         return out, (x*self.resolution, y*self.resolution)
 
     def view(self,stamp,pose_xyyaw,shape,origin):

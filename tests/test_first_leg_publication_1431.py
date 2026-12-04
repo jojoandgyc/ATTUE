@@ -131,7 +131,7 @@ def test_first_edge_completion_uses_the_observation_actually_reviewed(change):
 
     with patch('attue.unified_routes.pending_route_contact', inject):
         accepted = planner._offer_first_leg(first)
-    if change == 'same_target':
+    if change in ('same_target', 'no_new_candidate'):
         assert accepted and len(published) == 1
         route, = published
         assert route.source_cap == latest.cap and route.start == start
@@ -152,7 +152,9 @@ def test_a_replan_cannot_clear_the_braking_witness_but_new_depth_can(monkeypatch
         context = dict(session_id='run', epoch=SCOPE, pose=Pose(0., 0., 0.))
         p.submit(goal(at=9.9), None, **context)
         p.set_motion(stopped(9.99))
-        run = global_route(p, now[0])
+        # The initial map sees free space before the 9.80 s wall appears.
+        # Only the final 10.02 s observation actually sees through that wall.
+        run = global_route(p, 9.75)
         progress = stopped(9.99, route=run)
         p.set_motion(progress)
         wall = frame(at=9.8)

@@ -218,3 +218,56 @@ def test_status_read_cannot_start_late_on_the_old_sample(monkeypatch):
     assert clock() < window.ack_by
     assert ctl.urgent_stop_reason(clock()) == 'transition_braking_budget'
     assert not serial.writes
+
+
+@pytest.mark.parametrize('guard_time, defer', [(.01611, True), (.00047, False)])
+def test_timed_deceleration_books_companion_recheck_before_first_wire(monkeypatch, guard_time, defer):
+    from test_attue_known_partial_recovery import MotionIntent
+
+    ctl, _, serial, clock = board(monkeypatch)
+    # Tick 442 at CAP720, using the route, measured wheels, previous wire
+    # spans and shared absolute deadline from the 21:23 recording.
+    clock.now = 34505.904847184
+    t = clock()
+    route = replace(ctl.follower.route, revision=157, source_cap=720,
+                    start=Pose(4.743551, -.118377, .358495),
+                    segments=(Segment(.556677, .412092),), valid_until=34506.383996910)
+    ctl.state.world.pose_at = lambda _: (4.801842, -.127629, .440219)
+    ctl.state.routes.latest = lambda: route
+    ctl.follower.route = route
+    ctl._pending_command = WheelCommand(9, 13, 'wheel_transition', 157, route.session_id,
+                                        route.epoch, route.valid_until)
+    ctl.last_pair = (13, 19)
+    ctl.last_write = 34505.762376347
+    first = 34505.739793761
+    def side(address, start, rx_ms, elapsed_ms):
+        return dict(register=address, function='0x10', stage='complete', rx_uncertain=False,
+                    started=start, first_rx_ms=rx_ms, elapsed_ms=elapsed_ms)
+    receipt = dict(kind='speed', dispatched=True, acknowledged=True, transactions=[
+        side('0x0041', first, 5.488734, 15.660931),
+        side('0x0045', 34505.756177132, 5.910764, 6.060677)])
+    ctl._pace_after_speed_attempt(first, ctl.last_write, receipt)
+    stamp = 34505.867021031
+    ctl.history.clear()
+    ctl.history.append((stamp, -3., 2., True))
+    ctl._recent_reads.append((stamp, .056588))
+    ctl._bounded_start_until = 34505.946814878
+    ctl.feedback_slot_at = t
+    scope = ctl.state.motion_scope
+    calls = []
+    def contended(t):
+        if not calls:
+            clock.sleep(guard_time)
+        calls.append(t)
+        return scope(t)
+    ctl.state.motion_scope = contended
+    cmd = ctl._pending_command
+    intent = MotionIntent(ctl.sequence, 'FOLLOW', 1, cmd.left_rpm, cmd.right_rpm,
+                          clock(), clock()+.3, cmd.reason)
+    if defer:
+        with pytest.raises(MotionWriteCancelled) as caught:
+            ctl.guard(intent, pair_start=True)
+        assert caught.value.feedback_refresh_required and not caught.value.partial
+    else:
+        ctl.guard(intent, pair_start=True)
+    assert not serial.writes

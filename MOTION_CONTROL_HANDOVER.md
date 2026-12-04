@@ -17,7 +17,7 @@
 |---|---|
 | `event_fenced_body_alignment_v1` | `attue/evidence_retention.py`、`attue/live_alignment.py`、`attue/live_session.py`：真实轮速断档隔离旧坐标，仍可在满足既有覆盖及授权的条件下做短局部对中。 |
 | `shared_sweep_evidence_v1` | `attue/latest_raw.py`、`attue/route_handoff.py`、`attue/live_planner.py`、`attue/swept_geometry.py`：同 CAP／曝光／栅格几何共用扫掠证据；纯贴边不算驶入未知格，实测占据仍按闭边界检查。 |
-| `verified_coast_for_depth_only_v1` | [recover_guarded_partial()](attue/pair_withdrawal.py#L167) 与 `LiveSensorHub.verified_rollback_history()`：半写回滚已有真实 STOP 和两笔零速证明后，才把过渡实测读数补给**深度历史**；不补进动作积分、不重放旧段。看 `retained_coast_samples`。这与第 6 节的新通信恢复是两条路径。 |
+| `verified_coast_for_depth_only_v1`（旧导航）、`verified_coast_for_coordinates_v2`（统一地图） | [recover_guarded_partial()](attue/pair_withdrawal.py#L167) 在确认 STOP 和两笔双零后发布过渡实测读数到深度历史。统一地图核对采样间隔、坐标来源和轮速范围，合格时保留物理坐标。运控仍撤销旧路线并切换动作会话。见 `retained_coast_samples` 和 `attue_partial_resume_floor.coordinates_retained`。 |
 
 ## 2. 接触溯源：把挡路格查回原始深度
 

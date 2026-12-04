@@ -101,9 +101,18 @@ class HistoryTests(unittest.TestCase):
                 layers = [rng.integers(-1, 2, (11, 14), dtype=np.int8),
                           np.full((11, 14), -1, np.int8), np.zeros((11, 14), np.int8)]
                 layers[1][0, 0] = layers[1][-1, -1] = 1
-                for src, result in zip(layers, _resample_center_free(layers, u, v, yaw, None)):
-                    expected = _resample(lambda i,j: _in_frame(src, i, j), u, v, yaw, False)
-                    np.testing.assert_array_equal(result, expected)
+                expected = [_resample(lambda i,j: _in_frame(src, i, j), u, v, yaw, False)
+                            for src in layers]
+                for count in (1, 2, 3):
+                    results = _resample_center_free(layers[:count], u, v, yaw, None)
+                    for result, reference in zip(results, expected):
+                        np.testing.assert_array_equal(result, reference)
+
+    def test_interrupted_projection_never_returns_partial_layers(self):
+        v, u = np.indices((160, 160), dtype=float) + .3
+        src = np.ones((32, 32), dtype=np.int8)
+        checks = iter((False, True))
+        self.assertIsNone(_resample_center_free([src, src], u, v, .2, lambda: next(checks)))
 
     def test_paired_update_keeps_each_layers_time_and_duplicate_semantics(self):
         stable = HistoryMap(1., 12., 10., conservative_free=False)

@@ -58,7 +58,7 @@ class PersonEdgeHistory:
         # add evidence to the last accepted revision or remove any of its hits.
         return copy(self)
 
-    def update(self, stamp, epoch, pose, points, *, depth=None, geom=None, mount=None):
+    def update(self, stamp, epoch, pose, points, *, depth=None, geom=None, mount=None, with_stamps=False):
         """Return occupied world XYZ for this exposure; repeats do not vote twice."""
         old = self._contacts
         if epoch != self.epoch:
@@ -66,7 +66,7 @@ class PersonEdgeHistory:
         elif stamp < self.latest_stamp:
             raise ValueError("out-of-order person-edge observation")
         elif stamp == self.latest_stamp:
-            return old['point']
+            return (old['point'], old['last']) if with_stamps else old['point']
 
         cleared_count = 0
         if len(old):
@@ -121,4 +121,4 @@ class PersonEdgeHistory:
             self._contacts = contacts
         self.latest_stamp, self.epoch = stamp, epoch
         self.cleared_count = cleared_count
-        return contacts['point']
+        return (contacts['point'], contacts['last']) if with_stamps else contacts['point']

@@ -2,23 +2,36 @@
 
 Wheel measurements anchor the execution frame. An RGB-D odometry reset
 changes the visual-to-map alignment, without moving that frame. A gap in
-wheel motion starts a new scope, so old route/target coordinates cannot be
-reinterpreted in the new origin. No image processing or device I/O here.
+wheel sampling is reconciled only between measured endpoints with bounded
+motion disagreement. Unobserved motion outside that budget starts a new
+scope. No image processing or device I/O here.
 """
 from bisect import bisect_right
 from collections import deque
 from dataclasses import dataclass
 import math
 import threading
+from typing import NamedTuple
 
 from .planner import Pose, Segment
 from .live_sensor import MAP_OBSERVATION_HORIZON_S as _OBSERVATION_HORIZON
 from .spatial_frames import BASE, GYRO, apply_planar, compose_planar, inverse_planar
+from .swept_geometry import MEASURED_BODY
 
 
 _ZERO = (0., 0., 0.)
 _WHEEL_GAP = .30
 _WHEEL_HOLD = .15
+_BRIDGE_MAX_DT = .50
+# Coordinate retention may exceed the clearance of an individual route. The
+# route controller and historical occupancy use the full per-reference error.
+_BRIDGE_CORNER_LIMIT_M = .20
+_BRIDGE_TRAVEL_LIMIT_M = .25
+_BRIDGE_VISUAL_MARGIN_S = .05
+_VISUAL_STILL_HORIZON_S = 1.50
+_VISUAL_STILL_MAX_STEP_S = .20
+_VISUAL_STILL_PATH_M = .04
+_VISUAL_STILL_TURN_RAD = math.radians(2.5)
 _EDGE_ALIGNMENT_AGE_S = .35
 _EDGE_ALIGNMENT_HORIZON_S = .55
 _EDGE_ALIGNMENT_TURN = math.radians(12.)
@@ -41,6 +54,30 @@ class WorldGoal:
     cap: int
     evidence_kind: str = 'metric'
     camera_xy: tuple = _DEFAULT_CAMERA_XY
+
+
+@dataclass(frozen=True)
+class WheelGapDecision:
+    epoch: tuple
+    start_s: float
+    end_s: float
+    retained: bool
+    reason: str
+    distance_error_m: float | None = None
+    yaw_error_rad: float | None = None
+    corner_error_m: float | None = None
+    gyro_used: bool = False
+    visual_used: bool = False
+
+
+class _WheelKnot(NamedTuple):
+    stamp: float
+    pose: tuple
+    speed: float
+    yaw_rate: float
+    used_gyro: bool
+    interval_distance: float
+    total_travel: float
 
 
 def _advance(pose, distance, angle):
@@ -70,6 +107,8 @@ class UnifiedWorld:
         self._imu_tf = None
         self._gyro_axis = None
         self._corrections = deque(maxlen=512)
+        self.wheel_gap_decision = None
+        self._gap_events = deque(maxlen=64)
         self._reset_segment()
 
     def _reset_segment(self):
@@ -77,6 +116,10 @@ class UnifiedWorld:
         # publish a nonempty interval only after the whole batch is committed.
         epoch = None if self._generation is None else (self._generation, self._segment)
         self._wheel_coverage = (epoch, math.inf, -math.inf)
+        # Immutable sample-bounded history for readers in the send path.
+        self._gap_history = (epoch, -math.inf, ())
+        self._last_wheel_pair = None
+        self._visual_samples = deque(maxlen=64)
         self._wheels.clear()
         self._corrections.clear()
         self._visual_epoch = self._visual_alignment = None
@@ -96,6 +139,68 @@ class UnifiedWorld:
         """
         frame, oldest, newest = self._wheel_coverage
         return frame == epoch and math.isfinite(stamp) and oldest <= stamp <= newest + _WHEEL_HOLD + 1e-9
+
+    def gap_map_error(self, epoch, since, until=None):
+        """Relative translation/yaw uncertainty from sample gaps crossed by an observation.
+
+        Charge the full transition even if an observation lies inside it. Later
+        metres travelled convert angular disagreement into position uncertainty.
+        Ordinary queries outside a gap need only an immutable snapshot.
+        """
+        frame, forgotten, entries = self._gap_history
+        if frame != epoch or not isinstance(since, (int,float)) or math.isnan(since) or since < forgotten:
+            return math.inf, math.inf
+        if until is not None and (not math.isfinite(until) or until < since):
+            return math.inf, math.inf
+        if since == until:
+            return 0., 0.
+        if not entries or since >= entries[-1][0].end_s or (until is not None and until <= entries[0][0].start_s):
+            return 0., 0.
+        with self._lock:
+            frame, forgotten, entries = self._gap_history
+            if frame != epoch or since < forgotten or not self._wheels:
+                return math.inf, math.inf
+            # Locate distance along the wheel timeline, rather than guessing
+            # travel from net displacement (out-and-back travel counts).
+            query = self._wheels[-1][0] if until is None else until
+            idx = bisect_right(self._wheels, query, key=lambda row: row[0])-1
+            if idx < 0:
+                return math.inf, math.inf
+            knot = self._wheels[idx]
+            travel = knot.total_travel
+            if idx+1 < len(self._wheels):
+                nxt = self._wheels[idx+1]
+                travel += abs(nxt.interval_distance) * (query-knot.stamp) / (nxt.stamp-knot.stamp)
+            else:
+                travel += abs(knot.speed) * max(0.,query-knot.stamp)
+            distance = yaw = 0.
+            for gap, odometer in entries:
+                if gap.end_s > since and gap.start_s < query:
+                    chord = 2.*math.sin(gap.yaw_error_rad*.5)
+                    distance += gap.distance_error_m + max(0., travel-odometer)*chord
+                    yaw += gap.yaw_error_rad
+            return distance, yaw
+
+    def gap_pose_error(self, epoch, since, until=None):
+        distance, yaw = self.gap_map_error(epoch, since, until)
+        return distance + 2.*MEASURED_BODY.radius*math.sin(min(math.pi, yaw)*.5)
+
+    def recent_wheel_bridges(self, epoch, since, until=None):
+        frame, _, entries = self._gap_history
+        if epoch != frame or (until is not None and until <= since):
+            return ()
+        return tuple(event for event, _ in entries if event.end_s > since and
+                     (until is None or event.start_s < until))
+
+    def drain_wheel_gap_decisions(self):
+        with self._lock:
+            items = tuple(self._gap_events)
+            self._gap_events.clear()
+            return items
+
+    def _note_gap(self, decision):
+        self.wheel_gap_decision = decision
+        self._gap_events.append(decision)
 
     @property
     def metric_owner(self):
@@ -145,6 +250,25 @@ class UnifiedWorld:
             self._reset_segment()
             self._gyro.clear()
 
+    def integrate_guarded_stop(self, epoch, cancelled_at, verified_at, rows, rpm_limit):
+        """Retain coordinates only for an unbroken measured coast ending in two zeros."""
+        with self._lock:
+            if (epoch != self.epoch or not self._wheels or len(rows) < 2
+                    or rows[-2][1:3] != (0., 0.) or rows[-1][1:3] != (0., 0.)
+                    or not all(map(math.isfinite, (cancelled_at, verified_at, rpm_limit)))
+                    or rpm_limit <= 0. or self._wheel_head > cancelled_at
+                    or rows[0][0] <= cancelled_at or not 0. <= verified_at-rows[-1][0] <= _WHEEL_HOLD):
+                return False
+            previous = self._wheel_head
+            for stamp, left, right, accepted in rows:
+                if (accepted is not True or not all(map(math.isfinite, (stamp, left, right)))
+                        or not 0. < stamp-previous <= _WHEEL_GAP + 1.e-9
+                        or max(abs(left), abs(right)) > rpm_limit):
+                    return False
+                previous = stamp
+            self.update_wheels(rows)
+            return self.epoch == epoch
+
     def update_imu(self, samples, sensor_tf):
         """Use only calibrated, timestamped base-up gyro rates (rad/s)."""
         with self._lock:
@@ -185,15 +309,18 @@ class UnifiedWorld:
         changed_since = None
         previous_old = wheels[first-1][1]
         for i in range(first,len(wheels)):
-            a, previous, v, w, _ = wheels[i-1]
-            b, old, next_v, next_w, used = wheels[i]
-            turn = None if used else self._gyro_turn(a,b)
+            a, previous = wheels[i-1][:2]
+            b, old, next_v, next_w, used, distance, travel = wheels[i]
+            # An accepted gap already records the rotation and the uncertainty
+            # used to approve its coordinate bridge. Do not retrospectively
+            # change that decision on a late gyro batch.
+            turn = None if used or b-a > _WHEEL_GAP+1e-9 else self._gyro_turn(a,b)
             if turn is not None:
                 changed_since = a if changed_since is None else changed_since
             if changed_since is not None:
                 angle = old[2]-previous_old[2] if turn is None else turn
-                refined = _advance(previous, v*(b-a), angle)
-                wheels[i] = (b,refined,next_v,next_w,used or turn is not None)
+                refined = _advance(previous, distance, angle)
+                wheels[i] = _WheelKnot(b,refined,next_v,next_w,used or turn is not None,distance,travel)
             previous_old = old
         if changed_since is not None:
             self._reproject_target(changed_since)
@@ -206,7 +333,7 @@ class UnifiedWorld:
                 if pose is not None:
                     self._metric = person, apply_planar(pose, person.xy), pose, seen
 
-    def _gyro_turn(self, start, end):
+    def _gyro_turn(self, start, end, *, absolute=False):
         # A gyro interval must have real samples at both ends. Missing,
         # late or gapped gyro data falls back to the measured wheel turn.
         dt = end-start
@@ -223,10 +350,125 @@ class UnifiedWorld:
             lo, hi = max(start, a), min(end, b)
             # Integral of a linearly interpolated angular rate over the overlap.
             mean = wa + (wb-wa)*((lo+hi)*.5-a)/(b-a)
+            if absolute:
+                rate_lo = wa + (wb-wa)*(lo-a)/(b-a)
+                rate_hi = wa + (wb-wa)*(hi-a)/(b-a)
+                # Split at the zero crossing of the interpolated gyro rate.
+                mean = ((rate_lo**2+rate_hi**2)/(2.*abs(rate_hi-rate_lo))
+                        if rate_lo*rate_hi < 0 else abs(mean))
             total += mean*(hi-lo)
             if b >= end:
                 return total
         return None
+
+    def _visual_gap_samples(self, start, end):
+        """Measured background poses spanning the wheel interval in one visual frame."""
+        if self._visual_epoch is None or not self._visual_samples:
+            return ()
+        samples = tuple(self._visual_samples)
+        i = min(range(len(samples)), key=lambda i: abs(samples[i][0]-start))
+        j = min(range(len(samples)), key=lambda i: abs(samples[i][0]-end))
+        window = samples[i:j+1]
+        if (i >= j or abs(start-samples[i][0]) > _BRIDGE_VISUAL_MARGIN_S
+                or abs(end-samples[j][0]) > _BRIDGE_VISUAL_MARGIN_S
+                or any(epoch != self._visual_epoch for _,epoch,_ in window)):
+            return ()
+        return window
+
+    @staticmethod
+    def _visual_gap_motion(samples, start, end, v0, w0, v1, w1):
+        if not samples:
+            return None
+        a, b = samples[0], samples[-1]
+        delta = compose_planar(inverse_planar(a[2]), b[2])
+        prefix = _advance(_ZERO, v0*(a[0]-start), w0*(a[0]-start))
+        suffix = _advance(_ZERO, v1*(end-b[0]), w1*(end-b[0]))
+        return compose_planar(compose_planar(prefix, delta), suffix)
+
+    @staticmethod
+    def _stationary_visual_path(samples):
+        # Equal first/last poses can conceal an excursion and return. Check
+        # each intervening step, its actual spacing, and accumulated motion.
+        if len(samples) < 4:
+            return None
+        distance = turn = 0.
+        for (t0,_,p0), (t1,_,p1) in zip(samples,samples[1:]):
+            if t1-t0 > _VISUAL_STILL_MAX_STEP_S+1.e-9:
+                return None
+            distance += math.dist(p0[:2],p1[:2])
+            turn += abs(math.remainder(p1[2]-p0[2],math.tau))
+        return ((distance,turn) if distance <= _VISUAL_STILL_PATH_M
+                and turn <= _VISUAL_STILL_TURN_RAD else None)
+
+    def _wheel_gap(self, stamp, pair, v1, w1, gyro):
+        start, _, v0, w0 = self._wheels[-1][:4]
+        dt = stamp-start
+        reference = self.epoch, start, stamp
+        delayed_stop = dt > _BRIDGE_MAX_DT+1e-9
+        if dt > _VISUAL_STILL_HORIZON_S+1e-9 or (delayed_stop and
+                max(map(abs, (*self._last_wheel_pair, *pair))) > 1.):
+            return WheelGapDecision(*reference, False, 'gap_too_long')
+        # The preceding real samples are in this same supported segment.
+        # A previous reconciled delay contributes its own uncertainty; it
+        # does not make a second otherwise-supported transition a reset.
+        if len(self._wheels) < 3:
+            return WheelGapDecision(*reference, False, 'insufficient_recent_feedback')
+        if any(x*y < 0 for x,y in zip(self._last_wheel_pair, pair)):
+            return WheelGapDecision(*reference, False, 'wheel_reversal')
+        radius = MEASURED_BODY.radius
+        # Bound how much chassis motion is being interpolated at all; equal
+        # endpoint speeds at full throttle are not a reliable short bridge.
+        travel = max(abs(v0), abs(v1))*dt
+        if travel + radius*max(abs(w0), abs(w1))*dt > _BRIDGE_TRAVEL_LIMIT_M:
+            return WheelGapDecision(*reference, False, 'large_unobserved_motion')
+        vm, wm = (v0+v1)*.5, (w0+w1)*.5
+        turn = wm*dt if gyro is None else gyro
+        if gyro is not None and (abs(turn)*radius+travel > _BRIDGE_TRAVEL_LIMIT_M or
+                abs(gyro - wm*dt)*radius > _BRIDGE_CORNER_LIMIT_M):
+            return WheelGapDecision(*reference, False, 'gyro_motion_disagreement', gyro_used=True)
+        # Early/late-transition hypotheses include the preceding measured
+        # trend. This is a model disagreement allowance, not a guaranteed
+        # bound on arbitrary motion between two samples.
+        earlier = self._wheels[-1], self._wheels[-2], self._wheels[-3]
+        velocities = [(k.speed, k.yaw_rate) for k in earlier] + [(v1, w1)]
+        linear_error = max(abs(v-vm) for v,_ in velocities)*dt
+        yaw_error = max(abs(w*dt-turn) for _,w in velocities)
+        shift = _advance(_ZERO, vm*dt, turn)
+        samples = self._visual_gap_samples(start, stamp)
+        observed = self._visual_gap_motion(samples,start,stamp,v0,w0,v1,w1)
+        if delayed_stop:
+            max_creep = abs(self.model.motion(1.,1.)[0])
+            max_turn = max(abs(self.model.motion(1.,-1.)[1]), abs(self.model.motion(-1.,1.)[1]))
+            if any(abs(v) > max_creep+1.e-9 or abs(w) > max_turn+1.e-9 for v,w in velocities):
+                return WheelGapDecision(*reference, False, 'stationary_wheels_unconfirmed')
+            still = self._stationary_visual_path(samples)
+            gyro_travel = self._gyro_turn(start, stamp, absolute=True) if gyro is not None else None
+            if still is None or (gyro_travel is not None and gyro_travel > _VISUAL_STILL_TURN_RAD):
+                return WheelGapDecision(*reference, False, 'stationary_visual_unconfirmed',
+                                        gyro_used=gyro is not None, visual_used=bool(samples))
+            # Charge the full observed excursion for intermediate exposures,
+            # not just the displacement between the two static endpoints.
+            linear_error = max(linear_error, abs(vm)*dt + still[0])
+            yaw_error = max(yaw_error, abs(turn) + still[1])
+        if observed is None:
+            # Equal speeds at both ends do not prove constant motion. A
+            # short stop followed by a restart can occur between both reads.
+            linear_error = max(linear_error, abs(vm)*dt)
+            if gyro is None:
+                yaw_error = max(yaw_error, abs(turn))
+        else:
+            linear_error = max(linear_error, math.dist(observed[:2], shift[:2]))
+            yaw_error = max(yaw_error, abs(math.remainder(observed[2]-turn, math.tau)))
+        # Integer RPM feedback leaves up to half an RPM per wheel unobserved.
+        # The two opposite choices need not have equal yaw calibration.
+        linear_error += abs(self.model.motion(.5,.5)[0])*dt
+        yaw_error += max(abs(self.model.motion(.5,-.5)[1]),abs(self.model.motion(-.5,.5)[1]))*dt
+        linear_error += 2.*travel*math.sin(min(math.pi,yaw_error)*.5)
+        corner_error = linear_error + 2.*radius*math.sin(min(math.pi,yaw_error)*.5)
+        retained = corner_error <= _BRIDGE_CORNER_LIMIT_M
+        reason = 'stationary_visual_bridge' if delayed_stop else 'bounded_measured_transition'
+        return WheelGapDecision(*reference, retained, reason if retained else 'corner_error_exceeded',
+                                linear_error,yaw_error,corner_error,gyro is not None,observed is not None)
 
     def update_wheels(self, rows, *, return_latest_pose=False):
         """Append actual feedback; duplicate batches may be delivered safely."""
@@ -242,20 +484,44 @@ class UnifiedWorld:
                     continue
                 self._wheel_head = stamp
                 valid = accepted is True and all(map(math.isfinite, (left, right)))
-                if self._wheels and (not valid or stamp-self._wheels[-1][0] > _WHEEL_GAP+1e-9):
+                v,w = self.model.motion(left,right) if valid else (0.,0.)
+                valid = valid and math.isfinite(v) and math.isfinite(w)
+                gap = None
+                angle = None
+                if self._wheels and valid:
+                    prev = self._wheels[-1][0]
+                    angle = self._gyro_turn(prev, stamp)
+                    if stamp-prev > _WHEEL_GAP+1e-9:
+                        gap = self._wheel_gap(stamp, (left,right), v,w, angle)
+                        self._note_gap(gap)
+                if self._wheels and (not valid or (gap is not None and not gap.retained)):
+                    if not valid:
+                        self._note_gap(WheelGapDecision(
+                            self.epoch, self._wheels[-1][0], stamp, False, 'feedback_rejected'))
                     self._segment += 1
                     self._reset_segment()
                 if not valid:
                     continue
                 pose = _ZERO
+                distance = travel = 0.
                 if self._wheels:
-                    prev, origin, v, w, _ = self._wheels[-1]
-                    angle = self._gyro_turn(prev, stamp)
-                    pose = _advance(origin, v*(stamp-prev), w*(stamp-prev) if angle is None else angle)
+                    prev, origin, old_v, old_w, _, _, travel = self._wheels[-1]
+                    delta = stamp-prev
+                    distance = old_v*delta if gap is None else (old_v+v)*.5*delta
+                    wheel_turn = old_w*delta if gap is None else (old_w+w)*.5*delta
+                    pose = _advance(origin, distance, wheel_turn if angle is None else angle)
+                    travel += abs(distance)
+                    if gap is not None:
+                        epoch, forgotten, entries = self._gap_history
+                        if len(entries) == 64:
+                            forgotten, entries = entries[0][0].end_s, entries[1:]
+                        self._gap_history = epoch, forgotten, (*entries, (gap, travel))
                 else:
                     angle = None
-                v, w = self.model.motion(left, right)
-                self._wheels.append((stamp, pose, v, w, angle is not None))
+                self._last_wheel_pair = left,right
+                self._wheels.append(_WheelKnot(stamp, pose, v, w, angle is not None, distance, travel))
+                if gap is not None and gap.retained:
+                    self._reproject_target(gap.start_s)
             if self._wheels:
                 self._wheel_coverage = (self._wheel_coverage[0], self._wheels[0][0], self._wheels[-1][0])
                 if return_latest_pose:
@@ -268,13 +534,14 @@ class UnifiedWorld:
         if stamp > self._wheels[-1][0]+_WHEEL_HOLD+1e-9:
             return None
         idx = bisect_right(self._wheels, stamp, key=lambda row: row[0])-1
-        start, origin, v, w, _ = self._wheels[idx]
+        start, origin, v, w = self._wheels[idx][:4]
         if stamp == start:
             return origin
         if idx+1 < len(self._wheels):
             # Interpolate the turn committed to the current pose timeline.
-            end, following, _, _, _ = self._wheels[idx+1]
+            end, following, _, _, _, distance, _ = self._wheels[idx+1]
             angle = (following[2]-origin[2])*(stamp-start)/(end-start)
+            return _advance(origin, distance*(stamp-start)/(end-start), angle)
         else:
             angle = self._gyro_turn(start, stamp)
             if angle is None:
@@ -292,15 +559,34 @@ class UnifiedWorld:
             raw = self._wheel_pose(stamp)
             return None if raw is None else compose_planar(self._correction(stamp), raw)
 
+    def _valid_tracking_visual(self, result):
+        return (result is not None and result.quality == 'tracking'
+                and self._generation == result.camera_generation
+                and result.color_pose is not None and len(result.color_pose) == 3
+                and all(map(math.isfinite, result.color_pose))
+                and math.isfinite(result.color_exposure_s)
+                and result.color_exposure_s > self._visual_stamp)
+
+    def _cache_gap_visual(self, result):
+        stamp = result.color_exposure_s
+        if (getattr(result, 'source', None) in ('registered_rgbd_pnp', 'registered_rgbd_pnp_visual_only')
+                and (not self._visual_samples or stamp > self._visual_samples[-1][0])):
+            self._visual_samples.append((stamp, result.epoch, tuple(result.color_pose)))
+            return True
+        return False
+
+    def remember_gap_visual(self, result):
+        """Make an independent observation available to odometry without consuming its correction."""
+        with self._lock:
+            return self._valid_tracking_visual(result) and self._cache_gap_visual(result)
+
     def update_visual(self, result):
         """Align a visual epoch at its original exposure and smoothly correct wheel drift."""
-        if result is None or result.quality != 'tracking' or result.color_pose is None:
-            return False
         with self._lock:
-            stamp = result.color_exposure_s
-            if (self._generation != result.camera_generation or stamp <= self._visual_stamp or
-                    not math.isfinite(stamp) or not all(map(math.isfinite, result.color_pose))):
+            if not self._valid_tracking_visual(result):
                 return False
+            self._cache_gap_visual(result)
+            stamp = result.color_exposure_s
             raw = self._wheel_pose(stamp)
             if raw is None:
                 return False
@@ -401,6 +687,32 @@ class UnifiedWorld:
         direction = -1 if bearing.error_ratio > 0 else 1
         turn = direction * math.remainder(at_capture[2] + direction*_EDGE_ALIGNMENT_TURN - pose[2], math.tau)
         return pose[2] + direction * min(_EDGE_ALIGNMENT_TURN, max(0., turn))
+
+    def _remaining_approach(self, now, pose, loss, last_rgb):
+        """Carry a moving approach to its measured station across a detector miss."""
+        person, xy, source_pose, seen = self._metric
+        until = min(person.exposure_s, seen) + _OBSERVATION_HORIZON
+        if now >= until or loss.edge_only:
+            return None
+        ray = loss.search_bearing
+        if ray is not None and (ray.identity != person.identity or abs(ray.error_ratio) > .075):
+            return None
+        index = bisect_right(self._wheels, last_rgb, key=lambda row: row.stamp) - 1
+        if index < 0:
+            return None
+        # This is the measured velocity on the same pose timeline at the last
+        # sighting. A later reading does not restart a stopped or pivoting car.
+        wheel = self._wheels[index]
+        if wheel.speed <= .5 * MEASURED_BODY.width * abs(wheel.yaw_rate):
+            return None
+        station, heading = self._station(source_pose, xy, visible=True)
+        forward, left = apply_planar(inverse_planar(pose), station)
+        if forward <= .08 or abs(math.atan2(left, forward)) > math.radians(40.):
+            return None
+        # Later negative frames confirm camera operation. They cannot move the
+        # endpoint or renew the distance measurement used to reach it.
+        return WorldGoal(self.epoch, person.identity, 'follow', pose, xy, station, heading, 0,
+                         last_rgb, person.exposure_s, until, person.cap, 'last_metric_course', self.camera_xy)
 
     def _edge_alignment(self, now, pose, owner, bearing, *, measured_owner=False):
         horizon = _OBSERVATION_HORIZON if measured_owner else _EDGE_ALIGNMENT_HORIZON_S
@@ -513,6 +825,10 @@ class UnifiedWorld:
                 observed_pose = self.pose_at(ray.exposure_s) if ray is not None else None
                 search_heading = (observed_pose or pose)[2] + direction*loss.max_turn
             self._loss = (key, loss.loss_s, start, direction, search_heading, station, explore)
+            if loss.evidence_kind == 'detector_miss' and not explore:
+                approach = self._remaining_approach(now, pose, loss, last_rgb)
+                if approach is not None:
+                    return approach
             if visible:
                 if loss.evidence_kind == 'candidate_pending':
                     provisional = self._trial_goal(now, pose, ray, last_rgb, loss.trial_metric)

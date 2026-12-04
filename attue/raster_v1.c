@@ -104,3 +104,90 @@ finish:
     free(torso); free(labels); free(cells);
     return result;
 }
+
+/* Sample free/unknown at the centre. Any positive-area overlap with an
+ * occupied source square wins, including along the input's outer boundary.
+ * Stable and transient layers share geometry but never share their evidence. */
+void attue_project_history_v1(int rows, int cols, int layers, size_t count,
+        double cosine, double sine, double radius, const double *u, const double *v,
+        const int8_t *first, const int8_t *second, int8_t *out_first, int8_t *out_second) {
+    for (size_t k = 0; k < count; ++k) {
+        const double x = u[k], y = v[k];
+        int8_t a = -1, b = -1;
+        if (x >= -1.0 && x < (double)cols + 1.0 && y >= -1.0 && y < (double)rows + 1.0) {
+            const int col = (int)floor(x), row = (int)floor(y);
+            if (row >= 0 && row < rows && col >= 0 && col < cols) {
+                const size_t center = (size_t)row * cols + col;
+                a = first[center];
+                if (layers == 2) b = second[center];
+            }
+            for (int j = row-1; j <= row+1 && (a != 1 || (layers == 2 && b != 1)); ++j) {
+                if (j < 0 || j >= rows) continue;
+                const double dy = j + 0.5 - y;
+                if (fabs(dy) >= radius) continue;
+                for (int i = col-1; i <= col+1; ++i) {
+                    if (i < 0 || i >= cols) continue;
+                    const size_t n = (size_t)j * cols + i;
+                    if (first[n] != 1 && (layers == 1 || second[n] != 1)) continue;
+                    const double dx = i + 0.5 - x;
+                    if (fabs(dx) >= radius || fabs(cosine*dx + sine*dy) >= radius ||
+                            fabs(-sine*dx + cosine*dy) >= radius) continue;
+                    if (first[n] == 1) a = 1;
+                    if (layers == 2 && second[n] == 1) b = 1;
+                }
+            }
+        }
+        out_first[k] = a;
+        if (layers == 2) out_second[k] = b;
+    }
+}
+
+/* An occupied overlap wins; free requires every overlapping source square
+ * to be observed free. Out-of-frame squares count as unknown. */
+int attue_conservative_floor_v1(int rows, int cols, size_t count, double c, double s,
+        const int8_t *codes, const double *u, const double *v, int8_t *result) {
+    int aligned = fmin(fabs(c), fabs(s)) < 1e-9;
+    for (size_t k = 0; aligned && k < count; ++k) {
+        aligned = fabs(u[k] - floor(u[k]) - .5) < 1e-9 &&
+                  fabs(v[k] - floor(v[k]) - .5) < 1e-9;
+    }
+    const double radius = (1.0 + fabs(c) + fabs(s)) * .5 - 1e-9;
+    for (size_t k = 0; k < count; ++k) {
+        const double x = u[k], y = v[k];
+        if (!isfinite(x) || !isfinite(y)) return -1;
+        if (x < -1.0 || x >= (double)cols + 1.0 || y < -1.0 || y >= (double)rows + 1.0) {
+            result[k] = -1;
+            continue;
+        }
+        const int64_t col = (int64_t)floor(x), row = (int64_t)floor(y);
+        if (aligned) {
+            result[k] = row >= 0 && row < rows && col >= 0 && col < cols
+                      ? codes[(size_t)row * cols + (size_t)col] : -1;
+            continue;
+        }
+        int8_t code = 0;
+        for (int dj = -1; dj <= 1 && code != 1; ++dj) {
+            const int64_t j = row + dj;
+            const double dy = (double)j + .5 - y;
+            if (fabs(dy) >= radius) continue;
+            for (int di = -1; di <= 1; ++di) {
+                const int64_t i = col + di;
+                const double dx = (double)i + .5 - x;
+                if (fabs(dx) >= radius || fabs(c*dx + s*dy) >= radius ||
+                    fabs(-s*dx + c*dy) >= radius) continue;
+                if (j < 0 || j >= rows || i < 0 || i >= cols) {
+                    code = -1;
+                    continue;
+                }
+                const int8_t observed = codes[(size_t)j * cols + (size_t)i];
+                if (observed == 1) {
+                    code = 1;
+                    break;
+                }
+                if (observed != 0) code = -1;
+            }
+        }
+        result[k] = code;
+    }
+    return 0;
+}

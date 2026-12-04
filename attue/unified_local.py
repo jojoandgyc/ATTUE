@@ -3,25 +3,27 @@ import math
 
 import numpy as np
 
-from .planner import Segment
+from . import raster_native
+from .planner import Pose, Segment
 from .spatial_frames import apply_planar, compose_planar, inverse_planar
-from .swept_geometry import MEASURED_BODY, arc_hulls, braking_horizon, first_contact, sweep_steps
+from .swept_geometry import MEASURED_BODY, arc_hulls, braking_horizon, first_contact, sweep_steps, sweep_world_bounds
 from .unified_continuation import (
     NEAR_DEPTH_MAX_AGE_S, PERSON_CONTACT_S, NearContact, _actual_motion, _occupied, _retained_positives,
     check_local_leg as check_current_leg, checked_leg_join, near_braking_contact, wheels_support_direction,
 )
-from .unified_execution import route_remainder, segment_join
+from .unified_execution import route_remainder, segment_join, tracking_body
 
 
 def _hit_on_sweeps(mask, frame, sweeps, clearance):
     res = frame.resolution
+    ox, oy = frame.origin
     for pose, arc in sweeps:
-        radius = MEASURED_BODY.radius + 2.*clearance + abs(arc.distance) + 2.*res
-        col = math.floor((pose[0]-frame.origin[0])/res)
-        row = math.floor((pose[1]-frame.origin[1])/res)
-        n = math.ceil(radius/res)
-        local = mask[max(0,row-n):max(0,row+n+1), max(0,col-n):max(0,col+n+1)]
-        if local.any():
+        # In this exposure's axes the box bounds every substep of this arc.
+        # Returns alongside it need no per-substep polygon checks.
+        xmin, ymin, xmax, ymax = sweep_world_bounds(((Pose(*pose), arc),), clearance)
+        c0, c1 = math.floor((xmin-ox)/res-1.e-9), math.floor((xmax-ox)/res+1.e-9)+1
+        r0, r1 = math.floor((ymin-oy)/res-1.e-9), math.floor((ymax-oy)/res+1.e-9)+1
+        if mask[max(0,r0):max(0,r1), max(0,c0):max(0,c1)].any():
             hit = first_contact(lambda r0,r1,c0,c1: mask[r0:r1,c0:c1], mask.shape,
                                 frame.origin, res, pose, arc.distance, arc.angle, 1.,
                                 clearance=clearance, inspect_visible_portion=True)
@@ -30,14 +32,23 @@ def _hit_on_sweeps(mask, frame, sweeps, clearance):
     return None
 
 
-def braking_sweeps(progress, now):
+def braking_sweeps(progress, now, *, coast_s=0.):
     sweeps = []
-    if progress is not None and 0. <= now-progress.feedback_at <= .15:
+    if progress is not None and 0. <= now-progress.feedback_at <= max(.15, coast_s):
         for velocity, yaw, peak in _actual_motion(progress):
             if velocity or yaw:
-                horizon = braking_horizon(peak, progress.braking_rpm_s) + .10
+                horizon = coast_s + braking_horizon(peak, progress.braking_rpm_s) + .10
                 sweeps.append((progress.pose, Segment(velocity*horizon, yaw*horizon)))
     return tuple(sweeps)
+
+
+def remaining_near_contact(frame, newer, sweeps, clearance):
+    """A later full frame cleared the first hit; check the other cells on the same motion."""
+    inverse = inverse_planar(frame.pose)
+    local = [(compose_planar(inverse, (at.x, at.y, at.yaw)), leg) for at, leg in sweeps]
+    kept = _retained_positives(frame, _occupied(frame), [(newer, None)], local, clearance)
+    other = _hit_on_sweeps(kept, frame, local, clearance) if kept is not None else None
+    return NearContact.measured(frame, *other) if other is not None else None
 
 
 def route_sweeps(rest, brakes):
@@ -50,7 +61,58 @@ def route_sweeps(rest, brakes):
     return sweeps
 
 
-def raw_supports_rolling_sweeps(frame, sweeps, clearance):
+def _measured_blind_floor(frame, local_sweeps, clearance, floor_frames, cancelled=None):
+    """Fill only observed portions of the one-metre front-camera blind zone."""
+    unknown = frame.observed_cells < 0
+    if not floor_frames:
+        return unknown
+    xmin, ymin, xmax, ymax = sweep_world_bounds(local_sweeps, clearance)
+    resolution = frame.resolution
+    # Include straddling cells in the candidate patch, but a historical free
+    # cell has to be wholly inside the near blind zone in this exposure.
+    ox, oy = frame.origin
+    r0, c0 = max(0, math.floor((ymin-oy)/resolution)-1), max(0, math.floor((xmin-ox)/resolution)-1)
+    c1 = min(math.floor((MEASURED_BODY.front+1.-ox)/resolution), math.ceil((xmax-ox)/resolution)+1)
+    r1 = math.ceil((ymax-oy)/resolution)+1
+    if c1 <= c0 or r1 <= r0:
+        return unknown
+    rows, cols = np.nonzero(unknown[r0:r1,c0:c1])
+    rows += r0
+    cols += c0
+    start_body = tracking_body(clearance)
+    x0, y0 = ox+cols*resolution, oy+rows*resolution
+    # The downstream sweeper excludes the same initial chassis. Do not
+    # reproject floor behind or under its footprint just to discard it.
+    needed = ((x0 < -start_body.rear-1.e-8) | (x0+resolution > start_body.front+1.e-8)
+              | (y0 < -.5*start_body.width-1.e-8) | (y0+resolution > .5*start_body.width+1.e-8))
+    rows, cols = rows[needed], cols[needed]
+    for old in reversed(floor_frames):
+        if not len(rows):
+            break
+        if cancelled is not None and cancelled():
+            return None
+        tx, ty, angle = compose_planar(inverse_planar(old.pose), frame.pose)
+        c, s = math.cos(angle), math.sin(angle)
+        x, y = ox+(cols+.5)*resolution, oy+(rows+.5)*resolution
+        u, v = (tx+c*x-s*y-old.origin[0])/resolution, (ty+s*x+c*y-old.origin[1])/resolution
+        codes = old.observed_cells
+        if old.static is not None or old.dynamic is not None:
+            codes = codes.copy()
+            if old.static is not None:
+                codes[old.static == 1] = 1
+            if old.dynamic is not None:
+                codes[np.asarray(old.dynamic, dtype=bool)] = 1
+        # All overlapping source cells must be measured free. A newer
+        # measured hit also prevents any older observation from filling it.
+        support = raster_native.conservative_floor(codes, u, v, angle)
+        free = support == 0
+        unknown[rows[free], cols[free]] = False
+        rows, cols = rows[support < 0], cols[support < 0]
+    return unknown
+
+
+def raw_supports_rolling_sweeps(frame, sweeps, clearance, *, require_measured_free=False, floor_frames=(),
+                               cancelled=None):
     """Check the unfused full raster for a rolling edge already supported by history.
 
     The raster extent must contain the route and both wheel stopping envelopes.
@@ -66,39 +128,21 @@ def raw_supports_rolling_sweeps(frame, sweeps, clearance):
         return occupied[r0:r1, c0:c1]
 
     for start, leg in sweeps:
+        if cancelled is not None and cancelled():
+            return False
         local = compose_planar(inverse, (start.x, start.y, start.yaw))
         hit = first_contact(patch, occupied.shape, frame.origin, frame.resolution,
                             local, leg.distance, leg.angle, 1., clearance=clearance)
         if hit is not None:
             return False
+        if require_measured_free:
+            missing = _measured_blind_floor(frame, [(Pose(*local), leg)], clearance, floor_frames, cancelled)
+            if missing is None or first_contact(lambda r0,r1,c0,c1: missing[r0:r1,c0:c1], occupied.shape,
+                             frame.origin, frame.resolution, local, leg.distance, leg.angle, 1.,
+                             clearance=clearance, newly_swept=True,
+                             newly_swept_start_body=tracking_body(clearance)) is not None:
+                return False
     return True
-
-
-def sweep_world_bounds(sweeps, clearance):
-    """World AABB enclosing the continuous chassis and wheel-stop sweeps."""
-    if not sweeps:
-        return None
-    xmin = ymin = math.inf
-    xmax = ymax = -math.inf
-    for start, arc in sweeps:
-        # For each chassis corner, an arc of at most pi radians lies in
-        # its chord's bounding box enlarged by its maximum sagitta.
-        steps = sweep_steps(arc.distance, arc.angle)
-        pad = clearance + 1.e-8
-        if arc.angle:
-            pad += 2.*(abs(arc.distance/arc.angle)+MEASURED_BODY.radius)*math.sin(arc.angle/(4.*steps))**2
-        if abs(arc.angle) > math.pi:
-            pad += abs(arc.distance) + 2.*MEASURED_BODY.radius
-        elif arc.angle:
-            pad += 2.*(abs(arc.distance/arc.angle)+MEASURED_BODY.radius)*math.sin(arc.angle/4.)**2
-        for at in (start, arc.advance(start)):
-            c, sn = math.cos(at.yaw), math.sin(at.yaw)
-            for dx in (-MEASURED_BODY.rear, MEASURED_BODY.front):
-                for dy in (-MEASURED_BODY.width/2., MEASURED_BODY.width/2.):
-                    x, y = at.x + c*dx - sn*dy, at.y + sn*dx + c*dy
-                    xmin, ymin = min(xmin, x-pad), min(ymin, y-pad)
-                    xmax, ymax = max(xmax, x+pad), max(ymax, y+pad)
-    return xmin, ymin, xmax, ymax
 
 
 def _braking_bounds(motion, now, clearance):
@@ -221,10 +265,15 @@ def clear_outside_sweeps(frame, bounds, cell_budget, proof=None):
     hx, hy = (xmax-xmin)/2., (ymax-ymin)/2.
     x, y = c*dx+s*dy-frame.origin[0], -s*dx+c*dy-frame.origin[1]
     rx, ry = abs(c)*hx+abs(s)*hy, abs(s)*hx+abs(c)*hy
+    return _clear_raster_box(frame, x-rx, y-ry, x+rx, y+ry, cell_budget, proof)
+
+
+def _clear_raster_box(frame, xmin, ymin, xmax, ymax, cell_budget, proof=None):
+    """Bounds in metres from the exposure raster's lower corner."""
     res = frame.resolution
     rows, cols = frame.cells.shape
-    c0, c1 = max(0, math.floor((x-rx)/res-1.e-9)), min(cols, math.floor((x+rx)/res+1.e-9)+1)
-    r0, r1 = max(0, math.floor((y-ry)/res-1.e-9)), min(rows, math.floor((y+ry)/res+1.e-9)+1)
+    c0, c1 = max(0, math.floor(xmin/res-1.e-9)), min(cols, math.floor(xmax/res+1.e-9)+1)
+    r0, r1 = max(0, math.floor(ymin/res-1.e-9)), min(rows, math.floor(ymax/res+1.e-9)+1)
     if c1 <= c0 or r1 <= r0:
         return True
     # Ingress already enclosed every actual occupied cell (all layers).
@@ -270,33 +319,44 @@ def _retained_occupancy(frame, now, ordinary_until):
     return occupied
 
 
-def pending_route_contact(route, pose, progress, views, now, *, checked=(), checked_brakes=False):
+def pending_route_contact(route, pose, progress, views, now, *, checked=(), checked_brakes=False,
+                          brakes=None, prepared_sweeps=None):
     """Apply newest conclusive cells to the proposed tail and both stopping envelopes."""
-    rest = route_remainder(route, pose)
-    if not rest or not rest[1]:
-        return None
-    brakes = braking_sweeps(progress, now)
+    if brakes is None:
+        brakes = braking_sweeps(progress, now)
     stops = () if checked_brakes else brakes
-    sweeps = list(brakes)
     tested = {id(frame) for frame in checked}
     if not stops and all(id(frame) in tested for frame, _ in views):
         return None
-    start, legs = rest
-    for arc in legs:
-        sweeps.append((start, arc))
-        start = arc.advance(start)
-
-    bounds = sweep_world_bounds(route_sweeps(rest, brakes), route.clearance_m)
+    if prepared_sweeps is None:
+        rest = route_remainder(route, pose)
+        if not rest or not rest[1]:
+            return None
+        sweeps = route_sweeps(rest, brakes)
+        bounds = sweep_world_bounds(sweeps, route.clearance_m)
+    else:
+        # The publisher has already projected the remainder at this pass's
+        # exact pose and included the measured and acknowledged brakes.
+        sweeps, bounds = prepared_sweeps
     newer = []
     for frame, ordinary_until in sorted(views, key=lambda item: item[0].stamp, reverse=True):
         remaining = stops if id(frame) in tested else sweeps
         if not remaining or clear_outside_sweeps(frame, bounds, frame.cells.size):
             newer.append((frame, ordinary_until))
             continue
+        inverse = inverse_planar(frame.pose)
+        local = [(compose_planar(inverse,(at.x,at.y,at.yaw)), arc) for at,arc in remaining]
+        # Taking a world AABB and rotating it back can enclose a long strip
+        # of wall beside the road. Bound the actual arcs in the raster axes
+        # before resolving the temporal occupancy of the entire exposure.
+        xmin, ymin, xmax, ymax = sweep_world_bounds([(Pose(*at), arc) for at, arc in local],
+                                                     route.clearance_m)
+        ox, oy = frame.origin
+        if _clear_raster_box(frame, xmin-ox, ymin-oy, xmax-ox, ymax-oy, frame.cells.size):
+            newer.append((frame, ordinary_until))
+            continue
         occupied = _retained_occupancy(frame, now, ordinary_until)
         if occupied.any():
-            inverse = inverse_planar(frame.pose)
-            local = [(compose_planar(inverse,(at.x,at.y,at.yaw)), arc) for at,arc in remaining]
             hit = _hit_on_sweeps(occupied, frame, local, route.clearance_m)
             if hit is not None:
                 comparable = []
@@ -305,7 +365,7 @@ def pending_route_contact(route, pose, progress, views, now, *, checked=(), chec
                         continue
                     # An expired person return becomes unknown, so it cannot
                     # hide an intervening measured clearance or certify free space.
-                    free = (other.cells == 0) & ~_occupied(other)
+                    free = (other.observed_cells == 0) & ~_occupied(other)
                     cells = np.where(_retained_occupancy(other, now, until), 1, np.where(free, 0, -1))
                     comparable.append((other, cells))
                 if comparable:

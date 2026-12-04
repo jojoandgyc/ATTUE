@@ -156,26 +156,31 @@ def test_measured_near_obstacle_fences_an_older_global_answer(blocked_replan):
     stop = planner.latest()
     assert stop.restriction_revision == stop.revision > progress.route.revision
     assert not stop.segments
+    obstacle = NearContact.measured(depth, 50, 37)
+    assert obstacle.blocks(progress.pose, (Segment(2.6, 0.),), stop.clearance_m)
 
     release.set()
     wait_for(lambda: any(event == "attue_route_plan" and details.get("phase") == "discarded"
                          and details.get("cap") == 101 for event, details in traces))
-    assert planner.latest() is stop
-
     clock[0] = 10.85
     far_returns = replace(frame(at=10.84, fill=-1), source_depth_valid=True)
     assert planner.submit_map(far_returns, epoch=SCOPE)
-    wait_for(lambda: any(event == "attue_route_plan" and details.get("phase") == "discarded"
-                         and details.get("map_revision") == 2 for event, details in traces))
-    assert planner.latest() is stop
+    wait_for(lambda: planner.latest().map_revision == 2 and planner.latest().segments)
+    # A depth hole cannot erase the contact. A new route may bypass it or
+    # stop short of it while the detour is still being solved.
+    for route in planner._offered:
+        if route.revision > stop.revision:
+            assert route.restriction_revision >= stop.revision
+            assert not obstacle.blocks(route.start, route.segments, route.clearance_m)
 
     # Still within the contact lifespan, allow an explicitly observed free cell.
     clock[0] = 10.9
     assert planner.submit_map(frame(at=10.89), epoch=SCOPE)
-    wait_for(lambda: planner.latest().revision > stop.revision)
+    wait_for(lambda: planner.latest().map_revision == 3 and planner.latest().reason == "follow_station")
     resumed = planner.latest()
     assert resumed.reason == "follow_station" and resumed.segments
     assert resumed.restriction_revision == stop.revision
+    assert obstacle.blocks(resumed.start, resumed.segments, resumed.clearance_m)
 
 
 def test_continuation_accounts_for_acknowledged_motion_higher_than_feedback(blocked_replan):

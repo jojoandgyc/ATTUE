@@ -107,8 +107,9 @@ def test_wire_stop_after_cancelled_write_resets_the_next_route_ramp():
         tick()
     assert writer.last_pair == (24, 24)
     latest[0] = replace(a, revision=2, source_cap=2)
-    with pytest.raises(RuntimeError, match="new_action_revoked_pair"):
+    with pytest.raises(RuntimeError, match="new_action_revoked_pair") as revoked:
         tick()
+    assert revoked.value.decision_detail == "route_execution_deadline"
     # The board loop writes and confirms STOP in its cancellation handler.
     writer.last_pair, writer.last_write = (0, 0), now[0]
     latest[0] = replace(a, revision=3, source_cap=3)
@@ -157,8 +158,9 @@ def test_arrival_mid_pair_finishes_ordinary_write_but_measured_fence_cancels(har
     tick()
     tick()
     if hard_fence:
-        with pytest.raises(RuntimeError, match="new_action_revoked_pair"):
+        with pytest.raises(RuntimeError, match="new_action_revoked_pair") as revoked:
             tick()
+        assert revoked.value.decision_detail == "command_route_permission"
         assert switched == ["near_route_obstructed"]
         assert len(published) == 2
         return

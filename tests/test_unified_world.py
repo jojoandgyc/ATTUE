@@ -148,6 +148,31 @@ def test_missing_camera_frames_do_not_contribute_ten_seconds_of_search():
     assert w.goal(11.9,owner=OWNER) is None
 
 
+def test_rolling_detector_miss_uses_fixed_measured_station_until_range_expires():
+    w = make(wheel(0., .2, .2))
+    assert w.observe(subject(xy=(3.5, .1)))
+    initial = w.goal(0., owner=OWNER)
+    for i in range(1, 14):
+        now = i / 10
+        w.update_wheels([wheel(now, .2, .2)])
+        current = w.goal(now, owner=None, loss=loss(now))
+        if now < initial.valid_until:
+            assert current.evidence_kind == 'last_metric_course'
+            assert current.mode == 'follow' and current.station_xy == initial.station_xy
+            assert (current.cap, current.evidence_at, current.valid_until) == (
+                initial.cap, initial.evidence_at, initial.valid_until)
+            assert current.pose[0] > initial.pose[0]
+        else:
+            assert current.mode == 'search'
+
+
+def test_miss_at_station_or_while_reversing_does_not_create_forward_travel():
+    for speed, xy in ((.2, (2.4, 0.)), (-.2, (3.5, 0.))):
+        w = make(wheel(0., speed, speed), wheel(.1, speed, speed))
+        assert w.observe(subject(xy=xy))
+        assert w.goal(.1, owner=None, loss=loss(.1)).mode == 'search'
+
+
 def test_visible_trial_time_precedes_loss_and_later_trials_do_not_restart_exploration_clock():
     w = make(wheel(0.))
     assert w.observe(subject())

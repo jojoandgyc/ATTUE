@@ -13,6 +13,51 @@ from test_unified_first_leg import CONTEXT, stopped
 from test_unified_routes import SCOPE, START, frame, goal, wait_for
 
 
+def test_global_solver_can_finish_while_raw_route_is_still_being_checked():
+    clock = [9.]
+    sweeping, solved, fusing = threading.Event(), threading.Event(), threading.Event()
+    release_sweep, release_fusion = threading.Event(), threading.Event()
+    planner = UnifiedRoutePlanner(clock=lambda: clock[0])
+    original_update = _MapHistory.update
+
+    def build(history, observation, *args):
+        if observation.stamp == 9.95:
+            fusing.set()
+            assert release_fusion.wait(4.)
+        return original_update(history, observation, *args)
+
+    def check(*args):
+        sweeping.set()
+        assert release_sweep.wait(4.)
+        return raw_supports_rolling_sweeps(*args)
+
+    def solve(*args, **kwargs):
+        answer = _solve(*args, **kwargs)
+        solved.set()
+        return answer
+
+    with patch.object(_MapHistory, 'update', build), patch('attue.unified_routes._solve', solve), \
+            patch('attue.unified_routes.raw_supports_rolling_sweeps', check):
+        planner.start()
+        try:
+            planner.submit(None, frame(at=8.65), **CONTEXT)
+            wait_for(lambda: planner._geometry is not None)
+            clock[0] = 10.
+            planner.set_motion(stopped(9.99))
+            planner.submit_map(frame(at=9.95), epoch=SCOPE)
+            assert fusing.wait(2.)
+            planner.submit(goal(), None, **CONTEXT)
+            assert sweeping.wait(2.)
+            assert solved.wait(1.)
+            assert planner.latest() is None
+            release_sweep.set()
+            wait_for(lambda: planner.latest() is not None and planner.latest().segments)
+        finally:
+            release_sweep.set()
+            release_fusion.set()
+            planner.close()
+
+
 @pytest.mark.parametrize('change,keep', [
     ('same_arc', True), ('new_direction', False), ('obstacle', False),
     ('lower_speed', False), ('shorter_goal', False),
@@ -34,6 +79,26 @@ def test_two_full_follow_routes_compete_on_travel_and_braking_time(change, keep)
                      acknowledged_motion=(.15, 0., 17.))
     assert _keeps_rolling_prefix(current, current.segments[0], current.valid_until,
                                  path, target, wheels, 10.) is keep
+
+
+@pytest.mark.parametrize('incoming,duration,new_map,keep', [
+    (Segment(1.12739, .06412), .299, False, True),  # CAP542: 0.15 mm less projected travel
+    (Segment(1.155, .048), .163, False, True),      # CAP546: small curvature change far down the arc
+    (Segment(1.155, .048), .163, True, False),      # changed geometry needs the stricter full comparison
+    (Segment(1.10, .05), .163, False, False),       # the nearer endpoint is a real change
+    (Segment(1.155, -.35), .163, False, False),     # the next usable stretch turns the other way
+])
+def test_moving_full_arc_comparison_at_the_wheel_pose(incoming, duration, new_map, keep):
+    target = goal()
+    remaining = Segment(1.12754, .07360)
+    current = GlobalRoute('run', SCOPE, 112, 48, START, (remaining,), 10.432,
+                          reason='follow_station', source_goal=target)
+    candidate = replace(current, revision=113, map_revision=49 if new_map else 48,
+                        segments=(incoming,), valid_until=10. + duration)
+    wheels = stopped(9.99, route=current, velocity=.313, peak_rpm=24.,
+                     acknowledged_motion=(.327, 0., 24.))
+    assert _keeps_rolling_prefix(current, remaining, current.valid_until,
+                                 candidate, target, wheels, 10.) is keep
 
 
 @pytest.mark.parametrize('kind,wall', [('follow', False), ('search', False), ('follow', True)])

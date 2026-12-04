@@ -10,6 +10,7 @@ from .swept_geometry import BRAKE_REACTION_S, MEASURED_BODY
 # same tracking allowance the follower uses for a real axle pose. A heading
 # error sweeps the long front overhang even when the axle centre is on path.
 ROUTE_CLEARANCE_M = .10
+FORWARD_CRUISE_RPM = 100
 _BRAKE_RESERVE_S = BRAKE_REACTION_S + .15  # includes one fresh wheel-feedback interval
 
 
@@ -54,10 +55,14 @@ class GlobalRoute:
     speed_limit_rpm: float | None = None
     source_goal: object | None = None
     goal_generation: int | None = None
+    # Oldest capture used to place this route relative to the axle.
+    pose_reference_at: float | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "segments", tuple(self.segments))
         tracking_body(self.clearance_m)
+        if self.pose_reference_at is not None and not math.isfinite(self.pose_reference_at):
+            raise ValueError("invalid route pose reference")
         if self.speed_limit_rpm is not None and (not math.isfinite(self.speed_limit_rpm)
                                                  or self.speed_limit_rpm <= 0.):
             raise ValueError("invalid route speed limit")
@@ -143,7 +148,21 @@ class _Leg:
             distance = math.hypot(p.x - pose.x, p.y - pose.y)
             yaw_error = _wrap(p.yaw - pose.yaw)
             return (_corner_displacement(distance, yaw_error), frac, distance, yaw_error, p)
-        return min((error(frac) for frac in options), key=lambda item: (item[0], item[1]))
+        # Keep the existing along-route reference and progress ordering. At
+        # that reference use the displacement of the actual rigid chassis:
+        # translation and rotation can move a particular corner in opposite
+        # directions. Their sum of magnitudes is only an upper bound.
+        selected = min((error(frac) for frac in options), key=lambda item: (item[0], item[1]))
+        _, fraction, distance, yaw_error, reference = selected
+        if not distance or not yaw_error:
+            return selected
+        dx, dy = pose.x-reference.x, pose.y-reference.y
+        dc = math.cos(pose.yaw)-math.cos(reference.yaw)
+        ds = math.sin(pose.yaw)-math.sin(reference.yaw)
+        corner_error = max(math.hypot(dx+dc*x-ds*y, dy+ds*x+dc*y)
+                           for x in (-MEASURED_BODY.rear, MEASURED_BODY.front)
+                           for y in (-MEASURED_BODY.width*.5, MEASURED_BODY.width*.5))
+        return corner_error, fraction, distance, yaw_error, reference
 
 
 
@@ -225,13 +244,19 @@ class RouteFollower:
     immediately. Ordinary arrival slows along the path while it still has valid
     motion evidence and room to brake. Progress comes from the measured pose.
     """
-    def __init__(self, model, *, max_rpm, accel_rpm_s, brake_rpm_s):
-        if not all(math.isfinite(v) and v > 0 for v in (max_rpm, accel_rpm_s, brake_rpm_s)):
+    def __init__(self, model, *, max_rpm, accel_rpm_s, brake_rpm_s, gap_pose_error=None,
+                 forward_cruise_rpm=None, straight_cruise_deadline=None, forward_follow_accel_scale=1.):
+        if not all(math.isfinite(v) and v > 0 for v in (max_rpm, accel_rpm_s, brake_rpm_s, forward_follow_accel_scale)):
             raise ValueError("positive wheel limits required")
         self.model = model
         self.max_rpm = min(max_rpm, model.max_rpm)
+        self.forward_cruise_rpm = (self.max_rpm if forward_cruise_rpm is None else
+                                   min(FORWARD_CRUISE_RPM, forward_cruise_rpm, model.max_rpm))
+        self._straight_cruise_deadline = straight_cruise_deadline
         self.acceleration = accel_rpm_s
+        self.forward_acceleration = accel_rpm_s * forward_follow_accel_scale
         self.braking = brake_rpm_s
+        self._gap_pose_error = gap_pose_error
         self.feedback_path = None
         self._feedback_until = -math.inf
         self._scope = None
@@ -329,7 +354,8 @@ class RouteFollower:
         quantum = unit*(_BRAKE_RESERVE_S + .5/self.braking)
         return (error <= self.feedback_path.clearance_m and fraction + 1.e-5 >= self._fraction
                 and not segment_reached(segment, fraction, quantum)
-                and self._residual_fits(leg, pose, wheels, self.feedback_path.clearance_m, now))
+                and self._residual_fits(leg, pose, wheels, self.feedback_path.clearance_m, now,
+                                        pose_error=self.route_pose_error(self.feedback_path)))
 
     def wheel_feedback_restored(self):
         """Retire the old diagnostic without changing the route revision fence."""
@@ -360,7 +386,14 @@ class RouteFollower:
             self._pose_yaw_rate = _wrap(pose.yaw - previous[1]) / (now - previous[0])
         self._pose_sample = (now, pose.yaw)
 
-    def _residual_fits(self, leg, pose, wheels, clearance, now, *, feedback_horizon=.15):
+    def route_pose_error(self, route):
+        if self._gap_pose_error is None or route is None:
+            return 0.
+        reference = route.pose_reference_at if route.pose_reference_at is not None else route.source_stamp
+        error = self._gap_pose_error(route.epoch, reference)
+        return error if math.isfinite(error) and error >= 0. else math.inf
+
+    def _residual_fits(self, leg, pose, wheels, clearance, now, *, feedback_horizon=.15, pose_error=0.):
         # Compare the measured stopping arc with simultaneous progress along
         # this checked leg. On a concentric pivot or a matching translation
         # their common motion consumes path length, not tracking clearance.
@@ -368,6 +401,15 @@ class RouteFollower:
         s = leg.segment
         velocity, wheel_yaw = self.model.motion(*wheels)
         horizon = feedback_horizon + BRAKE_REACTION_S + max(map(abs, wheels))/(2.*self.braking)
+        if pose_error:
+            if pose_error >= clearance:
+                return False
+            # The axle may already be ahead by the position error. On a pivot
+            # reserve the corresponding angular error at the farthest corner.
+            angle_error = 2.*math.asin(pose_error/(2.*MEASURED_BODY.radius))
+            fraction += pose_error/abs(s.distance) if s.distance else angle_error/abs(s.angle)
+            # Heading uncertainty can also displace the axle as the wheels coast.
+            clearance -= pose_error*(1. + abs(velocity)*horizon/MEASURED_BODY.radius)
         latest_yaw = None
         if self._pose_sample is not None and .02 <= now-self._pose_sample[0] <= .15:
             latest_yaw = _wrap(pose.yaw-self._pose_sample[1]) / (now-self._pose_sample[0])
@@ -401,6 +443,33 @@ class RouteFollower:
         return (self.route is self._rejoin_route and command.segment_index < len(self._legs)
                 and self._residual_fits(self._legs[command.segment_index], pose, wheels,
                                         self.route.clearance_m, now))
+
+    def gap_motion_fits(self, route, index, pose, pairs, now, error, *, legs=None):
+        """Check the coast of both measured and commanded wheels on this checked curve."""
+        legs = self._legs if legs is None else legs
+        if not 0 <= index < len(legs):
+            return False
+        leg = legs[index]
+        distance, angle = leg.segment.distance, leg.segment.angle
+        # Consecutive pieces of the same geometric arc have no physical stop
+        # at their shared endpoint. Never extend a sweep across a change of curve.
+        for following in legs[index+1:]:
+            next_arc = following.segment
+            if distance:
+                if (next_arc.distance * distance <= 0.
+                        or not math.isclose(next_arc.angle/next_arc.distance, angle/distance,
+                                            rel_tol=0., abs_tol=1.e-12)):
+                    break
+            elif next_arc.distance or next_arc.angle*angle <= 0.:
+                break
+            if abs(angle+next_arc.angle) >= math.tau:
+                break
+            distance += next_arc.distance
+            angle += next_arc.angle
+        if (distance, angle) != (leg.segment.distance, leg.segment.angle):
+            leg = _Leg(leg.start, Segment(distance, angle))
+        return all(
+            self._residual_fits(leg, pose, pair, route.clearance_m, now, pose_error=error) for pair in pairs)
 
     def acknowledge_route(self, route):
         if self._rejoin_route is route:
@@ -448,21 +517,53 @@ class RouteFollower:
         offset = math.hypot(old_start.x - new_start.x, old_start.y - new_start.y)
         return offset + (abs(travel) + MEASURED_BODY.radius) * chord <= tolerance
 
-    def can_keep_equivalent_offer(self, offer, acknowledged, now, execution_deadline):
-        """Continue an already accepted leg when only the offered revision has changed."""
+    def can_keep_equivalent_offer(self, offer, acknowledged, now, execution_deadline,
+                                  *, pose=None, measured=None, pair=None):
+        """Keep the original receipt while both routes still cover the same motion."""
         active = self.route
         if (execution_deadline is None or active is None or active is not acknowledged or not self._legs
                 or self._seen != active.revision or self._unjoined is not None
                 or self._arrival is not None or self._braking_for_join or self._rejoin_route is not None
                 or self.feedback_path is not None or offer is None or offer.revision <= active.revision
-                or offer.source_cap != active.source_cap or offer.map_revision != active.map_revision):
-            return False
-        # Include the source goal, direction, full path, restrictions and all
-        # future GlobalRoute fields in the equality test.
-        if replace(active, revision=offer.revision) != offer:
+                or offer.source_cap != active.source_cap or offer.map_revision < active.map_revision):
             return False
         retained_until = execution_deadline(active)
-        return now < retained_until and retained_until == execution_deadline(offer)
+        if now >= retained_until or retained_until != execution_deadline(offer):
+            return False
+        if replace(active, revision=offer.revision) == offer:
+            return True
+        # A freshly mapped search pivot can begin at a later axle pose yet
+        # end at exactly the same heading. Keep A only while both checked
+        # sweeps still contain the actual axle, wheels and stopping motion.
+        if (pose is None or measured is None or not pair or pair[0] != -pair[1] or not pair[0]
+                or active.reason != 'search_heading' or active.mode != 'search' or active.source_goal is None
+                or len(active.segments) != 1 or len(offer.segments) != 1
+                or replace(active, revision=offer.revision, map_revision=offer.map_revision,
+                           start=offer.start, segments=offer.segments) != offer):
+            return False
+        old, new = self._legs[0], _Leg(offer.start, offer.segments[0])
+        target_heading_change = _wrap(offer.start.yaw + new.segment.angle - active.start.yaw - old.segment.angle)
+        if (old.segment.distance or new.segment.distance or old.segment.angle*new.segment.angle <= 0.
+                or abs(target_heading_change) > 1.e-8
+                or any(w*v <= 0. for w, v in zip(measured, pair))
+                or self.model.motion(*pair)[1]*new.segment.angle <= 0.):
+            return False
+        old_error, old_fraction, *_ = old.project(pose)
+        new_error, new_fraction, *_ = new.project(pose)
+        old_turn = old.segment.angle * (1. - old_fraction)
+        new_turn = new.segment.angle * (1. - new_fraction)
+        if (max(old_error, new_error) > active.clearance_m or old_fraction + 1.e-8 < self._fraction
+                or not math.isclose(old_turn, new_turn, abs_tol=1.e-8, rel_tol=0.)
+                or self.route_pose_error(active) or self.route_pose_error(offer)):
+            return False
+        return all(self._residual_fits(leg, pose, wheels, active.clearance_m, now)
+                   for leg in (old, new) for wheels in (measured, pair))
+
+    def cruise_until(self, route, now, pose, acknowledged_route, measured, acknowledged_pair, *, requested_peak=None):
+        peak = max(self.forward_cruise_rpm if requested_peak is None else requested_peak,
+                   *map(abs, measured), *map(abs, acknowledged_pair))
+        stop_distance = peak*self.model.circumference_m/60. * (_BRAKE_RESERVE_S + peak/(2.*self.braking))
+        return self._straight_cruise_deadline(route, now, pose, acknowledged_route, stop_distance)
 
     def _accept(self, route, pose, measured_pair, now, execution_deadline, acknowledged_route):
         if (self._scope != (route.session_id, route.epoch) or route.revision < self._seen
@@ -493,7 +594,7 @@ class RouteFollower:
             if now >= deadline:
                 self._unjoined = None
                 return
-            if (not self._braking_for_join
+            if (not self._braking_for_join and not self.route_pose_error(route)
                     and _corner_displacement(math.hypot(pose.x-prior_pose.x, pose.y-prior_pose.y),
                                              pose.yaw-prior_pose.yaw) < .005):
                 return
@@ -513,7 +614,11 @@ class RouteFollower:
                 self.stop("route_restricted")
             return
         legs = tuple(_route_legs(route))
-        join = _join(legs, pose, route.clearance_m)
+        pose_error = self.route_pose_error(route)
+        join = _join(legs, pose, route.clearance_m - pose_error)
+        if join is not None and pose_error and not self.gap_motion_fits(
+                route, join[0], pose, (measured_pair, self._setpoint or measured_pair), now, pose_error, legs=legs):
+            join = None
         if join is None:
             if restricted:
                 self.stop("route_restricted")
@@ -530,7 +635,8 @@ class RouteFollower:
                        for goal, old in zip(wheels, motion))
         rejoining = self._braking_for_join or self._rejoin_route is not None or self.feedback_path is not None
         if opposing or (rejoining and (deadline-now <= BRAKE_REACTION_S+1./self.braking
-                        or not self._residual_fits(legs[index], pose, measured_pair, route.clearance_m, now))):
+                        or not self._residual_fits(legs[index], pose, measured_pair, route.clearance_m, now,
+                                                   pose_error=pose_error))):
             # The old, acknowledged motion must brake on its own checked
             # geometry. A restricted old route can only issue STOP.
             if restricted:
@@ -567,18 +673,70 @@ class RouteFollower:
         v = math.copysign(self.max_rpm*self.model.circumference_m/60., segment.distance)
         return self.model.wheels(v, v*segment.angle/segment.distance)
 
+    def crossover_pair(self, offered, pose, measured, acknowledged, now, deadline, *,
+                       brake_step=None, requested=None):
+        """Join a pivot and a forward arc by bringing only the changing wheel to neutral."""
+        active = self.route
+        if (not self._braking_for_join or self._arrival or not self._unjoined or not acknowledged
+                or self.feedback_path is not None or self._rejoin_route is not None
+                or active is None or offered is None or self._index != 0 or len(self._legs) != 1
+                or not offered.segments or active.revision >= offered.revision
+                or offered.restriction_revision > active.revision
+                or (active.goal_generation is not None and offered.goal_generation is not None
+                    and active.goal_generation != offered.goal_generation)
+                or (active.session_id, active.epoch, active.target_session) !=
+                   (offered.session_id, offered.epoch, offered.target_session)):
+            return None
+        departing = self._legs[0]
+        entering = _Leg(offered.start, offered.segments[0])
+        a, b = departing.segment, entering.segment
+        if (a.angle*b.angle <= 0. or bool(a.distance) == bool(b.distance)
+                or min(a.distance, b.distance) < 0.):
+            return None
+        # Both arcs turn the same way. The outer wheel continues forward while
+        # the inner one goes to neutral; reversing it needs a subsequent sample.
+        outer = 1 if a.angle > 0. else 0
+        inner = 1 - outer
+        leaving, arriving = self._leg_wheels(a), self._leg_wheels(b)
+        if (leaving[inner]*arriving[inner] >= 0. or acknowledged[outer] <= 0
+                or measured[outer] < -1. or leaving[inner]*acknowledged[inner] < 0.
+                or (measured[inner]*leaving[inner] < 0. and abs(measured[inner]) > 1.)):
+            return None
+        if requested is None:
+            pair = list(acknowledged)
+            pair[inner] = round(math.copysign(max(0., abs(pair[inner])-brake_step), pair[inner]))
+            requested = tuple(pair)
+        if (requested[outer] != acknowledged[outer] or requested[inner]*acknowledged[inner] < 0
+                or abs(requested[inner]) > abs(acknowledged[inner])):
+            return None
+        until = min(deadline(active), deadline(offered))
+        peak = max(*map(abs, measured), *map(abs, acknowledged))
+        if (min(active.speed_limit_rpm or self.max_rpm, offered.speed_limit_rpm or self.max_rpm) < peak
+                or now + _BRAKE_RESERVE_S + peak/self.braking >= until):
+            return None
+        for route, leg in ((active, departing), (offered, entering)):
+            error = self.route_pose_error(route)
+            if not all(self._residual_fits(leg, pose, pair, route.clearance_m, now, pose_error=error)
+                       for pair in (measured, acknowledged, requested)):
+                return None
+        return requested, until
+
     def execution_leg(self, index):
         """Snapshot the checked arc and compatible suffix when a pair is acknowledged."""
         if 0 <= index < len(self._legs):
             return _ExecutionLeg(self._legs[index], *self._continuation[index])
         return None
 
-    def execution_budget(self, measured_pair, acknowledged_pair, *, serial_handoff_s=0., location=None):
+    def execution_budget(self, measured_pair, acknowledged_pair, *, serial_handoff_s=0., location=None,
+                         pose_error=0.):
         """Estimate when the faster of actual and acknowledged motion needs to brake."""
         checked, fraction = location if location is not None else (self.execution_leg(self._index), self._fraction)
         if checked is None:
             return None
         travel, turn = checked.remaining(fraction)
+        if pose_error:
+            travel = max(0., travel-pose_error)
+            turn = max(0., turn-2.*math.asin(min(1.,pose_error/(2.*MEASURED_BODY.radius))))
         leg = checked.path.segment
         brake = [0., 0.]
         rate = [0., 0.]
@@ -610,7 +768,7 @@ class RouteFollower:
         return self._command((0, 0), reason)
 
     def tick(self, route, *, session_id, epoch, pose, measured_pair, now, execution_deadline=None,
-             acknowledged_route=None):
+             acknowledged_route=None, acknowledged_pair=None, route_update_deadline=None):
         if (session_id, epoch) != self._scope:
             self.stop("awaiting_route")
             self._pose_sample = self._pose_yaw_rate = None
@@ -640,12 +798,15 @@ class RouteFollower:
             return self._zero(self._idle_reason)
         dt = .05 if self._last_tick is None else max(0., min(.1, now - self._last_tick))
         self._last_tick = now
+        pose_error = self.route_pose_error(self.route)
         while self._index < len(self._legs):
             leg = self._legs[self._index]
             s = leg.segment
             corner_error, fraction, _, yaw_error, on_route = leg.project(pose)
             if corner_error > self.route.clearance_m:
                 return self._zero("route_departure")
+            if pose_error and corner_error + pose_error >= self.route.clearance_m:
+                return self._zero("wheel_gap_pose_uncertain")
             self._fraction = max(self._fraction, fraction)
             linear = bool(s.distance)
             positive_unit = (self.model.circumference_m/60. if linear else
@@ -668,9 +829,29 @@ class RouteFollower:
             self.completed_route = completed
             return command
 
+        cruise_until = -math.inf
+        forward_tracking = (acknowledged_route is not None and self._arrival is None and not self._braking_for_join
+                and self._rejoin_route is None and self._unjoined is None and not pose_error
+                and self.feedback_path is None and acknowledged_pair and min(acknowledged_pair) > 0
+                and min(measured_pair) >= 0 and s.distance > 0. and abs(s.angle) <= .08)
+        acceleration = self.acceleration
+        if (forward_tracking and min(measured_pair) > 0 and self.route.mode == 'follow'
+                and self.route.reason in ('follow_station', 'global_first_leg')
+                and self.route.speed_limit_rpm is None and self.route is acknowledged_route
+                and getattr(self.route.source_goal, 'evidence_kind', None) == 'metric'):
+            acceleration = self.forward_acceleration
+        if forward_tracking and self.forward_cruise_rpm > self.max_rpm and self._straight_cruise_deadline is not None:
+            # Only the next ramped pair can reach the wire during this tick. On a
+            # collinear handoff, reserve its stop inside the already observed arc.
+            next_peak = min(self.forward_cruise_rpm, math.ceil(max(acknowledged_pair) + acceleration*dt))
+            cruise_until = min(self._deadline, self.cruise_until(self.route, now, pose, acknowledged_route,
+                                                                 measured_pair, acknowledged_pair,
+                                                                 requested_peak=next_peak))
+        cruising = cruise_until-now > _BRAKE_RESERVE_S
+        motion_limit = self.forward_cruise_rpm if cruising else self.max_rpm
         if linear:
             unit = self.model.circumference_m / 60.
-            v = math.copysign(self.max_rpm * unit, s.distance)
+            v = math.copysign(motion_limit * unit, s.distance)
             # Correct modest lateral/heading error without cutting across future legs.
             lateral = (-(pose.x-on_route.x)*math.sin(on_route.yaw)
                        + (pose.y-on_route.y)*math.cos(on_route.yaw))
@@ -689,32 +870,76 @@ class RouteFollower:
         if progress_per_rpm <= 0.:
             return self._zero("route_below_resolution")
         available = self.execution_leg(self._index).remaining(self._fraction)[0 if linear else 1]
+        if pose_error:
+            along_error = pose_error if linear else 2.*math.asin(pose_error/(2.*MEASURED_BODY.radius))
+            available = max(0., available-along_error)
         reaction = _BRAKE_RESERVE_S
         stopping_limit = self.braking * (math.sqrt(reaction**2 + 2.*available /
                                         (progress_per_rpm * self.braking)) - reaction)
         lease_limit = self.braking * max(0., self._deadline - now - BRAKE_REACTION_S)
+        # A scheduling timeout alone must not slow a moving pair on the same reviewed arc.
+        # Hold at most the last hardware ACK. Project both it and actual wheel motion through
+        # braking; the physical endpoint, tracking envelope and any live restriction still apply.
+        if (self.route is acknowledged_route and acknowledged_pair and any(acknowledged_pair)
+                and self._arrival is None and not self._braking_for_join
+                and route_update_deadline is not None and self._deadline > route_update_deadline(self.route)
+                and lease_limit < max(map(abs, acknowledged_pair))
+                and self.gap_motion_fits(self.route, self._index, pose, (measured_pair, acknowledged_pair),
+                                         now, pose_error)):
+            lease_limit = max(map(abs, acknowledged_pair))
         # The axle must shed its previous motion at the end of an actual
         # pivot/translation or reversal, including a slow motor's response.
         # Compatible legs share one terminal budget, including straight joins.
         measured_rate = self.model.motion(*measured_pair)[0 if linear else 1]
         closing_rate = max(0., measured_rate * math.copysign(1., s.distance if linear else s.angle))
         terminal_limit = max(1., (available - .30*closing_rate) / (.55 * progress_per_rpm))
-        speed_limit = self.route.speed_limit_rpm or self.max_rpm
-        peak_limit = min(self.max_rpm, speed_limit, stopping_limit, lease_limit, terminal_limit)
+        speed_limit = self.route.speed_limit_rpm or motion_limit
+        if cruising:
+            # The next decision can order braking when evidence expires. Reserve
+            # the entire stop along observed geometry before releasing this pair.
+            # The write itself must finish within the original capture/goal lease.
+            spatial_peak = min(motion_limit, speed_limit, stopping_limit, terminal_limit, peak)
+            trial = tuple(round(r*spatial_peak/peak) for r in desired)
+            if (min(trial) > 0 and self.gap_motion_fits(self.route, self._index, pose,
+                    (measured_pair, acknowledged_pair, trial), now, 0.)):
+                lease_limit = motion_limit
+                self._deadline = cruise_until
+            else:
+                motion_limit = self.max_rpm
+        peak_limit = min(motion_limit, speed_limit, stopping_limit, lease_limit, terminal_limit)
         if peak_limit < 1.:
             return self._zero("braking_for_expiry" if lease_limit < 1. else "braking_for_endpoint")
+        if (self._braking_for_join and self.route is acknowledged_route and acknowledged_pair
+                and max(map(abs, acknowledged_pair)) <= min(lease_limit, motion_limit, speed_limit)):
+            crossover = self.crossover_pair(route, pose, measured_pair, acknowledged_pair, now,
+                                            execution_deadline, brake_step=dt*self.braking)
+            if crossover is not None:
+                pair, until = crossover
+                progress_rate = abs(self.model.motion(*pair)[0 if linear else 1])
+                if progress_rate <= progress_per_rpm * peak_limit:
+                    self._deadline = min(self._deadline, until)
+                    self._setpoint = pair
+                    return self._command(pair, "wheel_crossover")
         scale = min(1., peak_limit/peak)
         target = tuple(r*scale for r in desired)
-        current = self._setpoint if self._setpoint is not None else measured_pair
+        current = (acknowledged_pair if cruising else
+                   self._setpoint if self._setpoint is not None else measured_pair)
         # Brake the existing pair together while a wheel still has significant
         # measured motion in the opposite direction. Holding just that wheel at
         # zero while accelerating its peer would introduce an unplanned pivot.
         if self._arrival is not None or self._braking_for_join or any(
                 goal*measured < 0 and abs(measured)>1. for goal, measured in zip(target, measured_pair)):
             target = (0., 0.)
+        # Extra forward slew starts at the last paired write, and applies only
+        # while both wheel targets are still building in the same direction.
+        if acceleration != self.acceleration:
+            if all(goal >= ack for goal, ack in zip(target, acknowledged_pair)):
+                current = acknowledged_pair
+            else:
+                acceleration = self.acceleration
         fraction = 1.
         for old, goal in zip(current, target):
-            rate = self.acceleration if abs(goal) > abs(old) else self.braking
+            rate = acceleration if abs(goal) > abs(old) else self.braking
             if goal != old:
                 fraction = min(fraction, rate*dt / abs(goal-old))
         # A common interpolation factor preserves the planned curvature when
@@ -728,8 +953,17 @@ class RouteFollower:
             capped = math.floor(peak_limit)
             if new_peak > capped:
                 new = tuple(r*capped/new_peak for r in new)
-        self._setpoint = new
-        pair = tuple(round(max(-self.max_rpm, min(self.max_rpm, r))) for r in new)
+        # Scale both wheels together if a straight authorization was withdrawn.
+        # Ramps and send pacing may only use a currently authorized pair.
+        scale = min(1., motion_limit / max(1., *map(abs, new)))
+        self._setpoint = tuple(r*scale for r in new)
+        pair = tuple(round(r) for r in self._setpoint)
+        if max(map(abs, pair)) > self.max_rpm and not self.gap_motion_fits(
+                self.route, self._index, pose, (measured_pair, acknowledged_pair, pair), now, 0.):
+            return self._zero("braking_for_endpoint")
+        if pose_error and not self.gap_motion_fits(self.route, self._index, pose,
+                                                   (measured_pair, pair), now, pose_error):
+            return self._zero("wheel_gap_pose_uncertain")
         if self._arrival is not None:
             return self._command(pair, "following_distance_braking") if any(pair) else self._zero("following_distance")
         if self._braking_for_join:

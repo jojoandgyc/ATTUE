@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 
-from attue.planner import Segment
+from attue.planner import Pose, Segment
 from test_feedback_path_resume import ResumeBench
 from test_unified_routes import START
 
@@ -67,6 +67,66 @@ def test_repeated_equivalent_offers_do_not_start_new_time_budget():
             assert b.executor._acknowledged_route is latest
     b.tick(deadline+.01, (0., 0.))
     assert b.last_command()['reason'] == 'route_expired' and b.requests[-1].stop
+
+
+def test_remapped_search_pivot_retains_its_ack_and_stops_on_the_next_restriction():
+    b = at_constant_speed(pivot=True)
+    old = b.route
+    ack = b.executor.last_write
+    sent = len(b.requests)
+    # The remapped pivot starts 1.8 mm away and 0.07 rad further along,
+    # exactly as in CAP821. Both terminate at the same absolute heading.
+    b.pose = (.0004, -.0018, -.10)
+    successor = publish(b, start=Pose(.0003, -.00177, -.07),
+                        legs=(Segment(0., -.73),), map_rev=old.map_revision+1)
+    b.tick(ack+.068, (8., -7.))
+    assert len(b.requests) == sent and b.executor.last_write == ack
+    assert b.executor._acknowledged_route is old and b.planner._executing == old.revision
+    assert b.last_command()['execution_id'] == old.revision < successor.revision
+    b.publish(legs=(), restrict=True)
+    b.tick(ack+.116, (8., -7.))
+    assert len(b.requests) == sent+1 and b.requests[-1].stop
+
+
+def test_restriction_published_during_review_stops_in_this_tick(monkeypatch):
+    b = at_constant_speed(pivot=True)
+    old = b.route
+    ack = b.executor.last_write
+    sent = len(b.requests)
+    b.pose = (.0004, -.0018, -.10)
+    publish(b, start=Pose(.0003, -.00177, -.07),
+            legs=(Segment(0., -.73),), map_rev=old.map_revision+1)
+    original = b.executor.follower.can_keep_equivalent_offer
+
+    def review(*args, **kwargs):
+        assert original(*args, **kwargs)
+        b.publish(legs=(), restrict=True)
+        return True
+
+    monkeypatch.setattr(b.executor.follower, 'can_keep_equivalent_offer', review)
+    b.tick(ack+.068, (8., -7.))
+    assert len(b.requests) == sent+1 and b.requests[-1].stop
+
+
+@pytest.mark.parametrize('change', ['heading', 'axle', 'reversal', 'coasting', 'braking', 'source', 'restriction'])
+def test_different_or_unreachable_pivot_is_considered_immediately(change):
+    b = at_constant_speed(pivot=True)
+    old = b.route
+    ack = b.executor.last_write
+    b.pose = (.0004, -.0018, -.10)
+    start = Pose(.0003 if change != 'axle' else .13, -.00177, -.07)
+    angle = {'heading': -.81, 'reversal': .73}.get(change, -.73)
+    goal = replace(b.goal, cap=b.goal.cap+1) if change == 'source' else b.goal
+    new = publish(b, goal=goal, start=start, legs=(Segment(0., angle),), map_rev=old.map_revision+1,
+                  restrict=change == 'restriction')
+    wheels = (8., -7.)
+    if change == 'coasting':
+        wheels = (11., 5.)
+    if change == 'braking':
+        wheels = (60., -60.)
+    assert not b.executor.follower.can_keep_equivalent_offer(
+        new, old, ack+.068, b.executor._execution_deadline, pose=Pose(*b.pose),
+        measured=wheels, pair=b.executor.last_pair)
 
 
 @pytest.mark.parametrize('change', ['route', 'shorter_lease', 'target', 'evidence_extended', 'restriction', 'operator_pause'])
